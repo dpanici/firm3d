@@ -4,6 +4,8 @@ __all__ = [
     "CatapultCartesianField",
 ]
 
+import warnings
+
 import numpy as np
 
 from firm3d.catapult.utils import (
@@ -78,6 +80,13 @@ class CatapultBoozerField(_CatapultBoozerTable):
             by about as much as they do under a tenfold change of the
             solver tolerance. Use it for statistics over an ensemble, not
             for following a particular particle.
+        stellsym: Whether to use stellarator symmetry: tabulate only
+            :math:`\theta \in [0, \pi]` and map :math:`\theta > \pi` onto
+            it. The default, None, takes ``field.stellsym``. With False,
+            :math:`\theta` covers :math:`[0, 2\pi]` with ``2 * ntheta``
+            cells, at the same resolution, which a field without stellarator
+            symmetry needs. True for a non-symmetric field traces a
+            symmetrized copy of it, and warns.
 
     Attributes:
         dtype: The numpy dtype matching ``precision``.
@@ -86,10 +95,11 @@ class CatapultBoozerField(_CatapultBoozerTable):
         quad_info: The tabulated field, in ``dtype``.
         maxJ: The largest Jacobian seen on the grid, for rejection sampling
             of positions.
+        stellsym: Whether the kernels use stellarator symmetry.
         field_type, vacuum, nfp, psi0: Taken from the field.
     """
 
-    def __init__(self, field, ns, ntheta, nzeta, precision="double"):
+    def __init__(self, field, ns, ntheta, nzeta, precision="double", stellsym=None):
         if isinstance(field, ShearAlfvenWave):
             raise TypeError(
                 "CatapultBoozerField tabulates equilibrium fields; use "
@@ -97,6 +107,17 @@ class CatapultBoozerField(_CatapultBoozerTable):
             )
         super().__init__(field, ns, ntheta, nzeta, precision, ("vac", ""))
         self.field = field
+        field_stellsym = bool(getattr(field, "stellsym", True))
+        if stellsym is None:
+            stellsym = field_stellsym
+        elif stellsym and not field_stellsym:
+            warnings.warn(
+                "stellsym=True for a field without stellarator symmetry: theta > pi "
+                "is mirrored onto theta < pi, so a symmetrized field is traced",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        self.stellsym = bool(stellsym)
         self.srange, self.trange, self.zrange, self.quad_info, self.maxJ = (
             boozer_interpolant(
                 field,
@@ -106,6 +127,7 @@ class CatapultBoozerField(_CatapultBoozerTable):
                 nzeta,
                 vacuum=self.vacuum,
                 dtype=self.dtype,
+                stellsym=self.stellsym,
             )
         )
 
@@ -142,6 +164,9 @@ class CatapultPerturbedBoozerField(_CatapultBoozerTable):
         maxJ: The largest Jacobian seen on the grid, for rejection sampling
             of positions.
         field_type, vacuum, nfp, psi0: Taken from the equilibrium.
+        stellsym: Always True: the perturbed kernels tabulate only
+            :math:`\theta \in [0, \pi]`, so the equilibrium must be
+            stellarator symmetric.
         saw_omega, saw_srange, saw_m, saw_n, saw_phihats, saw_nharmonics: The
             waves, as the kernels take them.
     """
@@ -153,7 +178,13 @@ class CatapultPerturbedBoozerField(_CatapultBoozerTable):
                 "use CatapultBoozerField for an equilibrium field"
             )
         B0 = perturbed_field.B0
+        if not getattr(B0, "stellsym", True):
+            raise ValueError(
+                "the perturbed GPU kernels use stellarator symmetry, but the "
+                "equilibrium under the waves is not stellarator symmetric"
+            )
         super().__init__(B0, ns, ntheta, nzeta, precision, ("vac", "nok"))
+        self.stellsym = True
         self.perturbed_field = perturbed_field
         self.B0 = B0
         self.srange, self.trange, self.zrange, self.quad_info, self.maxJ = (
@@ -204,6 +235,12 @@ class CatapultCartesianField:
             :func:`trace_particles_cartesian_with_collisions_gpu` requires a
             field built with one, and the collisionless entry points refuse
             one. Collisions are traced in double precision.
+        stellsym: Whether to use stellarator symmetry: look up only
+            :math:`z \geq 0` and map :math:`z < 0` onto it. The default,
+            None, uses it exactly when the grid has no :math:`z < 0` part,
+            where it is needed; a grid that covers :math:`z < 0` is then read
+            directly, which a field without stellarator symmetry needs.
+            False with a grid that starts at :math:`z \geq 0` raises.
 
     Attributes:
         dtype: The numpy dtype matching ``precision``.
@@ -211,9 +248,17 @@ class CatapultCartesianField:
             each coordinate.
         quad_info: The tabulated field and distance function, in ``dtype``.
         has_flux_label: Whether the flux label column is present.
+        stellsym: Whether the kernel uses stellarator symmetry.
     """
 
-    def __init__(self, field, surface_classifier, precision="double", flux_label=None):
+    def __init__(
+        self,
+        field,
+        surface_classifier,
+        precision="double",
+        flux_label=None,
+        stellsym=None,
+    ):
         self.dtype = _dtype_from_precision(precision)
         if flux_label is not None and self.dtype != np.float64:
             raise ValueError(
@@ -226,6 +271,16 @@ class CatapultCartesianField:
         self.rrange, self.phirange, self.zrange, self.quad_info = cartesian_interpolant(
             field, surface_classifier, flux_label=flux_label, dtype=self.dtype
         )
+        half_domain = self.zrange[0] >= 0
+        if stellsym is None:
+            stellsym = half_domain
+        elif not stellsym and half_domain:
+            raise ValueError(
+                "stellsym=False needs a grid that also covers z < 0, but the z "
+                f"range starts at {self.zrange[0]}; build the field on a z range "
+                "spanning the whole plasma"
+            )
+        self.stellsym = bool(stellsym)
 
     @property
     def precision(self):

@@ -34,6 +34,7 @@ from firm3d.field.boozermagneticfield import (
 )
 from firm3d.field.tracing import (
     IterationStoppingCriterion,
+    MaxToroidalFluxStoppingCriterion,
     trace_particles_boozer,
     trace_particles_boozer_perturbed,
 )
@@ -59,6 +60,8 @@ from firm3d.catapult.tracing import (
     trace_particles_cartesian_gpu,
 )
 from firm3d.trajectory_helpers import compute_loss_fraction
+
+from .cylindrical_test_fields import rphiz_to_xyz, sample_inside, torus_field
 
 HAS_CUDA = hasattr(firm3dpp, "test_gpu_interpolation")
 n_test_pts = 10000
@@ -110,6 +113,24 @@ def final_states(res_tys, boozer=True):
     if boozer:
         final[:, 1:4] = pseudo_cartesian(final[:, 1:4])
     return final
+
+
+def assert_same_traces(testcase, a, b, rtol, atol, time_rtol, min_fraction):
+    """
+    Final states a and b of the same particles traced on the GPU in two tables
+    that agree to round-off must agree. But round-off grows along an orbit,
+    the adaptive step sizes follow it, and the collisionless kernel stops at
+    the first step boundary at or past tmax, so the two runs of a particle can
+    end at different times, up to a step apart. Compare the rows whose end
+    times agree to time_rtol, and require at least min_fraction of them to.
+    """
+    same_time = np.isclose(a[:, 0], b[:, 0], rtol=time_rtol, atol=0)
+    testcase.assertGreaterEqual(
+        np.mean(same_time),
+        min_fraction,
+        f"only {np.mean(same_time):.2f} of the particles end at the same time",
+    )
+    np.testing.assert_allclose(a[same_time], b[same_time], rtol=rtol, atol=atol)
 
 
 def sample_test_points(n_test_pts):
@@ -1325,6 +1346,280 @@ class TestGPUTracingCartesian(unittest.TestCase):
             return final_states(res_tys, boozer=False)
 
         check_single_precision(self, run, 1e-6, [1, 2, 3, 4])
+
+
+# not stellarator symmetric: |B| has sin(m theta - n nfp zeta) terms up to 1.7%
+# of B00 = 1 T, at R0 = 1 m and minor radius 0.25 m
+LASYM_FILE = "tests/test_files/boozmn_LandremanSenguptaPlunk_section5p3.nc"
+LASYM_EKIN = 1e4 * 1.602176634e-19  # 10 keV: a gyroradius of 1.4 cm in 1 T
+
+
+@unittest.skipUnless(HAS_CUDA, "CUDA support not available")
+class TestGPUStellsym(unittest.TestCase):
+    """
+    Without stellarator symmetry (stellsym=False) the tables cover the whole
+    domain, theta in [0, 2 pi] in Boozer coordinates and z < 0 in Cartesian
+    coordinates, and the kernels read them there instead of mirroring.
+    """
+
+    res = 15
+
+    @classmethod
+    def setUpClass(cls):
+        # interpolated with the cells the GPU table uses, 2 * res over theta in
+        # [0, 2 pi], so that both evaluate the same piecewise polynomial
+        cls.bri_lasym = BoozerRadialInterpolant(
+            LASYM_FILE, 3, mpol=20, ntor=18, enforce_vacuum=True
+        )
+        cls.lasym = InterpolatedBoozerField(
+            cls.bri_lasym,
+            3,
+            ns_interp=cls.res,
+            ntheta_interp=2 * cls.res,
+            nzeta_interp=cls.res,
+        )
+
+    def _boozer_gpu_interpolation(self, cfield, stz, stellsym):
+        out = firm3dpp.test_gpu_interpolation(
+            cfield.quad_info,
+            cfield.srange,
+            cfield.trange,
+            cfield.zrange,
+            np.array(stz, order="C"),
+            "boozer_vacuum",
+            stz.shape[0],
+            stellsym=stellsym,
+        )
+        return out.reshape(stz.shape[0], -1)
+
+    def _inits(self, n, vtotal, seed=0):
+        rng = np.random.default_rng(seed)
+        stz = np.column_stack(
+            (
+                rng.uniform(0.1, 0.8, n),
+                rng.uniform(0, 2 * np.pi, n),
+                rng.uniform(0, 2 * np.pi, n),
+            )
+        )
+        return stz, rng.uniform(-vtotal, vtotal, n)
+
+    def test_boozer_interpolant_without_symmetry(self):
+        field = self.lasym
+        self.assertFalse(field.stellsym)
+        cfield = CatapultBoozerField(field, self.res, self.res, self.res)
+        self.assertFalse(cfield.stellsym)
+
+        stz = sample_test_points(2000)
+        field.set_points(stz)
+        cpu = np.hstack((field.modB(), field.modB_derivs(), field.G(), field.iota()))
+        gpu = self._boozer_gpu_interpolation(cfield, stz, stellsym=False)
+        np.testing.assert_allclose(gpu, cpu, rtol=1e-8, atol=1e-8)
+
+        # a half table read by symmetry, as the kernels read every field
+        # before, agrees for theta <= pi and gets |B| wrong beyond it
+        with self.assertWarns(RuntimeWarning):
+            half = CatapultBoozerField(
+                field, self.res, self.res, self.res, stellsym=True
+            )
+        gpu = self._boozer_gpu_interpolation(half, stz, stellsym=True)
+        upper = np.mod(stz[:, 1], 2 * np.pi) > np.pi
+        np.testing.assert_allclose(gpu[~upper], cpu[~upper], rtol=1e-8, atol=1e-8)
+        self.assertGreater(np.max(np.abs(gpu[upper, 0] - cpu[upper, 0])), 1e-3)
+
+    def test_boozer_trace_without_symmetry_matches_cpu(self):
+        field = self.lasym
+        vtotal = np.sqrt(2 * LASYM_EKIN / MASS)
+        stz, vpar = self._inits(200, vtotal)
+        tmax = 1e-5  # about one toroidal transit
+        kwargs = {
+            "mass": MASS,
+            "charge": CHARGE,
+            "Ekin": LASYM_EKIN,
+            "tol": 1e-9,
+            "forget_exact_path": True,
+        }
+        full = CatapultBoozerField(field, self.res, self.res, self.res)
+        with self.assertWarns(RuntimeWarning):
+            half = CatapultBoozerField(
+                field, self.res, self.res, self.res, stellsym=True
+            )
+        gpu = {
+            cfield.stellsym: final_states(
+                trace_particles_boozer_gpu(cfield, stz, vpar, tmax=tmax, **kwargs)[0]
+            )
+            for cfield in (full, half)
+        }
+
+        def cpu_at(times):
+            # the GPU stops at the first step boundary at or past tmax, so the
+            # CPU traces each particle to the time the GPU stopped it at
+            return final_states(
+                [
+                    trace_particles_boozer(
+                        field,
+                        stz[i : i + 1],
+                        vpar[i : i + 1],
+                        tmax=t,
+                        stopping_criteria=[MaxToroidalFluxStoppingCriterion(1.0)],
+                        **kwargs,
+                    )[0][0]
+                    for i, t in enumerate(times)
+                ]
+            )
+
+        # compare (x1, x2) = s (cos theta, sin theta) of the particles every
+        # tracer keeps to tmax, by the 90th percentile: a few orbits near the
+        # trapped-passing boundary amplify the solvers' differences
+        kept = np.ones(len(stz), dtype=bool)
+        err = {}
+        for stellsym, out in gpu.items():
+            cpu = cpu_at(out[:, 0])
+            kept &= (out[:, 0] >= tmax) & np.isclose(cpu[:, 0], out[:, 0], rtol=1e-12)
+            err[stellsym] = np.abs(out[:, 1:3] - cpu[:, 1:3]).max(axis=1)
+        self.assertGreater(kept.sum(), 100)
+        err = {stellsym: np.percentile(e[kept], 90) for stellsym, e in err.items()}
+        # measured: 6e-7 without symmetry, 0.2 with it
+        self.assertLess(err[False], 1e-5)
+        self.assertGreater(err[True], 1e-2)
+
+    def test_boozer_symmetric_field_unchanged(self):
+        # a symmetric field read without symmetry: the full table is the
+        # mirror image of the half table, so the two read the same everywhere,
+        # and the traces agree
+        vtotal = np.sqrt(2 * ENERGY / MASS)
+        stz, vpar = self._inits(256, vtotal)
+        points = self._inits(2000, vtotal, seed=5)[0]
+        for vacuum in (True, False):
+            _bri, field, _nfp = get_field(
+                "examples/inputs/boozmn_aten_rescaled_low_res.nc", self.res, vacuum
+            )
+            cfields = [
+                CatapultBoozerField(
+                    field, self.res, self.res, self.res, stellsym=stellsym
+                )
+                for stellsym in (True, False)
+            ]
+            for cfield, stellsym in zip(cfields, (True, False)):
+                self.assertEqual(cfield.stellsym, stellsym)
+                self.assertEqual(cfield.vacuum, vacuum)
+
+            half, full = (
+                firm3dpp.test_gpu_interpolation(
+                    cfield.quad_info,
+                    cfield.srange,
+                    cfield.trange,
+                    cfield.zrange,
+                    np.array(points, order="C"),
+                    "boozer_vacuum" if vacuum else "boozer",
+                    points.shape[0],
+                    stellsym=cfield.stellsym,
+                ).reshape(points.shape[0], -1)
+                for cfield in cfields
+            )
+            np.testing.assert_allclose(full, half, rtol=1e-10, atol=1e-10)
+
+            half, full = (
+                final_states(
+                    trace_particles_boozer_gpu(
+                        cfield,
+                        stz,
+                        vpar,
+                        tmax=1e-6,
+                        mass=MASS,
+                        charge=CHARGE,
+                        Ekin=ENERGY,
+                        tol=1e-9,
+                        forget_exact_path=True,
+                    )[0]
+                )
+                for cfield in cfields
+            )
+            # measured: about 45% of the rows end within 1e-8 of each other,
+            # and those agree to 5e-7
+            assert_same_traces(
+                self,
+                full,
+                half,
+                rtol=1e-5,
+                atol=1e-6,
+                time_rtol=1e-8,
+                min_fraction=0.3,
+            )
+
+    def test_cartesian_interpolant_without_symmetry(self):
+        field, surface = torus_field(Bx=0.25)
+        cfield = CatapultCartesianField(field, surface)
+        self.assertFalse(cfield.stellsym)
+        rphiz = sample_inside(2000, fill=1.2)
+        field.set_points_cyl(rphiz)
+        cpu = np.hstack((field.B_cyl(), field.GradAbsB_cyl()))
+
+        def gpu(stellsym):
+            out = firm3dpp.test_gpu_interpolation(
+                cfield.quad_info,
+                cfield.rrange,
+                cfield.phirange,
+                cfield.zrange,
+                np.array(rphiz, order="C"),
+                "cartesian_vacuum",
+                rphiz.shape[0],
+                stellsym=stellsym,
+            )
+            return out.reshape(rphiz.shape[0], -1)[:, :6]
+
+        np.testing.assert_allclose(gpu(False), cpu, rtol=1e-6, atol=1e-6)
+        # mirroring z < 0 onto z > 0 gets this field wrong there
+        below = rphiz[:, 2] < 0
+        out = gpu(True)
+        np.testing.assert_allclose(out[~below], cpu[~below], rtol=1e-6, atol=1e-6)
+        self.assertGreater(np.max(np.abs(out[below] - cpu[below])), 1e-2)
+
+    def test_cartesian_symmetric_field_unchanged(self):
+        # a symmetric field on a grid over z >= 0 (read by symmetry) and on one
+        # over the whole plasma, read with and without it: the grids share
+        # their nodes, so the three traces agree
+        half_field, surface = torus_field(full_z=False)
+        full_field, _ = torus_field()
+        cfields = [
+            CatapultCartesianField(half_field, surface),
+            CatapultCartesianField(full_field, surface),
+            CatapultCartesianField(full_field, surface, stellsym=True),
+        ]
+        self.assertEqual([cf.stellsym for cf in cfields], [True, False, True])
+        vtotal = np.sqrt(2 * ENERGY / MASS)
+        rng = np.random.default_rng(1)
+        xyz = rphiz_to_xyz(sample_inside(256))
+        vpar = rng.uniform(-vtotal, vtotal, xyz.shape[0])
+        out = [
+            final_states(
+                trace_particles_cartesian_gpu(
+                    cfield,
+                    xyz,
+                    vpar,
+                    tmax=2e-7,
+                    mass=MASS,
+                    charge=CHARGE,
+                    Ekin=ENERGY,
+                    tol=1e-9,
+                    forget_exact_path=True,
+                )[0],
+                boozer=False,
+            )
+            for cfield in cfields
+        ]
+        self.assertTrue(np.any(xyz[:, 2] < 0) and np.any(out[0][:, 3] < 0))
+        for other in out[1:]:
+            # measured: every row ends within 1e-6 of the other, and agrees
+            # to 4e-6
+            assert_same_traces(
+                self,
+                other,
+                out[0],
+                rtol=2e-5,
+                atol=1e-6,
+                time_rtol=1e-6,
+                min_fraction=0.9,
+            )
 
 
 if __name__ == "__main__":

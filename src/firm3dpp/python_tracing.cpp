@@ -196,7 +196,8 @@ void init_tracing(py::module_ &m){
         py::arg("tol"),
         py::arg("dt_in").noconvert(),
         py::arg("mu_in").noconvert(),
-        py::arg("nparticles")
+        py::arg("nparticles"),
+        py::arg("stellsym") = true
         );
 
     m.def("cartesian_gpu_tracing", &cartesian_gpu_tracing<float>,
@@ -213,7 +214,8 @@ void init_tracing(py::module_ &m){
         py::arg("tol"),
         py::arg("dt_in").noconvert(),
         py::arg("mu_in").noconvert(),
-        py::arg("nparticles")
+        py::arg("nparticles"),
+        py::arg("stellsym") = true
         );
 
     m.def("boozer_gpu_tracing", &boozer_gpu_tracing<double>,
@@ -232,7 +234,8 @@ void init_tracing(py::module_ &m){
         py::arg("mu_in").noconvert(),
         py::arg("psi0"),
         py::arg("nparticles"),
-        py::arg("vacuum") = false
+        py::arg("vacuum") = false,
+        py::arg("stellsym") = true
         );
 
     m.def("boozer_gpu_tracing", &boozer_gpu_tracing<float>,
@@ -251,7 +254,8 @@ void init_tracing(py::module_ &m){
         py::arg("mu_in").noconvert(),
         py::arg("psi0"),
         py::arg("nparticles"),
-        py::arg("vacuum") = false
+        py::arg("vacuum") = false,
+        py::arg("stellsym") = true
         );
 
 
@@ -272,7 +276,8 @@ void init_tracing(py::module_ &m){
         py::arg("nparticles"),
         py::arg("backgrounds"),
         py::arg("vacuum")=false,
-        py::arg("rng_seed")=(unsigned long long)0
+        py::arg("rng_seed")=(unsigned long long)0,
+        py::arg("stellsym")=true
     );
 
     m.def("cartesian_collision_gpu_tracing", &cartesian_collision_gpu_tracing,
@@ -290,7 +295,8 @@ void init_tracing(py::module_ &m){
         py::arg("dt_in").noconvert(),
         py::arg("nparticles"),
         py::arg("backgrounds"),
-        py::arg("rng_seed")=(unsigned long long)0
+        py::arg("rng_seed")=(unsigned long long)0,
+        py::arg("stellsym")=true
     );
 
     m.def("boozer_saw_gpu_tracing", &boozer_saw_gpu_tracing<double>,
@@ -396,7 +402,8 @@ void init_tracing(py::module_ &m){
         py::arg("zrange"),
         py::arg("loc").noconvert(),
         py::arg("coordinates"),
-        py::arg("n_points")
+        py::arg("n_points"),
+        py::arg("stellsym") = true
         );
 
     m.def("test_gpu_interpolation", &test_gpu_interpolation<float>,
@@ -406,7 +413,8 @@ void init_tracing(py::module_ &m){
         py::arg("zrange"),
         py::arg("loc").noconvert(),
         py::arg("coordinates"),
-        py::arg("n_points")
+        py::arg("n_points"),
+        py::arg("stellsym") = true
         );
 
 

@@ -131,6 +131,13 @@ __constant__ double saw_srange_d[4]; // used for SAW RHS only
 __constant__ bool rescale_abstol_var_d = true;
 __constant__ bool is_test_d = false;
 
+// Whether map_to_grid may use stellarator symmetry to look up only half the
+// domain: z >= 0 in Cartesian, theta <= pi in Boozer coordinates. Only valid for
+// a stellarator-symmetric field; with false the table must cover the whole
+// domain. Every host entry point sets it through set_stellsym(), so a value
+// never carries over from an earlier launch.
+__constant__ bool stellsym_d = true;
+
 // the thermal backgrounds the collision kick reads, and the base RNG seed.
 // coll_n_backgrounds_d is 0 unless a collisional launch uploaded profiles,
 // which disables the kick even in a collisional kernel.
@@ -749,7 +756,7 @@ __device__ void map_to_grid_cartesian(T* interp_pt, T* x_temp, bool* symmetry_ex
     phi += period*(phi < 0);
 
     // exploit stellarator symmetry
-    symmetry_exploited[threadIdx.x] = z < 0;
+    symmetry_exploited[threadIdx.x] = stellsym_d && z < 0;
     if(symmetry_exploited[threadIdx.x]){
         z = -z;
         phi = 2*M_PI - phi;
@@ -770,13 +777,19 @@ __device__ void map_to_grid_boozer(T* interp_pt, T* x_temp, bool* symmetry_explo
     T x2 = x_temp[2*PARTICLES_PER_BLOCK + threadIdx.x];
     T s = hypot(x1, x2);
     interp_pt[threadIdx.x] = s;
-    symmetry_exploited[threadIdx.x] = x2 < 0;
 
-    // we want to exploit periodicity in the B-field, but leave sin(theta) unchanged
-    // compute the following without fmod atan2 in [-pi, pi]
-    // T t = fmod(theta, T(2*M_PI));
-    // t += 2*M_PI*(t < 0);
-    T t = atan2(fabs(x2), x1);
+    T t;
+    if(stellsym_d){
+        // the table covers theta in [0, pi]; theta in (pi, 2 pi) is mirrored
+        // onto it, which leaves sin(theta) unchanged up to sign
+        symmetry_exploited[threadIdx.x] = x2 < 0;
+        t = atan2(fabs(x2), x1);
+    } else {
+        // the table covers theta in [0, 2 pi]
+        symmetry_exploited[threadIdx.x] = false;
+        t = atan2(x2, x1);
+        t += T(2*M_PI)*(t < 0);
+    }
     interp_pt[PARTICLES_PER_BLOCK + threadIdx.x] = t;
 
 
@@ -1456,6 +1469,12 @@ static void release_collision_backgrounds(double* owned)
     gpuErrchk(cudaFree(owned));
 }
 
+// Set stellsym_d. Called by every host entry point, so that a value never
+// carries over from an earlier launch.
+static void set_stellsym(bool stellsym){
+    gpuErrchk(cudaMemcpyToSymbol(stellsym_d, &stellsym, sizeof(bool)));
+}
+
 template<typename T, RHS id, bool coll, typename... Args>
 vector<T> gpu_tracing(py::array_t<T> quad_pts, py::array_t<double> x1_range, py::array_t<double> x2_range, py::array_t<double> x3_range,
     py::array_t<T> loc_init, double m, double q, double vtotal, py::array_t<T> vtang, py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in,
@@ -1609,22 +1628,25 @@ vector<T> gpu_tracing(py::array_t<T> quad_pts, py::array_t<double> x1_range, py:
 template<typename T>
 vector<T> cartesian_gpu_tracing(py::array_t<T> quad_pts, py::array_t<double> rrange,
         py::array_t<double> phirange, py::array_t<double> zrange, py::array_t<T> xyz_init, double m, double q, double vtotal, py::array_t<T> vtang,
-        py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, int nparticles){
+        py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, int nparticles, bool stellsym){
+            set_stellsym(stellsym);
             return gpu_tracing<T, RHS::GC_CartesianVacuum, false>(quad_pts, rrange, phirange, zrange, xyz_init, m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, nparticles);
         }
 
 template vector<double> cartesian_gpu_tracing<double>(py::array_t<double> quad_pts, py::array_t<double> rrange,
         py::array_t<double> phirange, py::array_t<double> zrange, py::array_t<double> xyz_init, double m, double q, double vtotal, py::array_t<double> vtang,
-        py::array_t<double> tmax, double tol, py::array_t<double> dt_in, py::array_t<double> mu_in, int nparticles);
+        py::array_t<double> tmax, double tol, py::array_t<double> dt_in, py::array_t<double> mu_in, int nparticles, bool stellsym);
 
 template vector<float> cartesian_gpu_tracing<float>(py::array_t<float> quad_pts, py::array_t<double> rrange,
         py::array_t<double> phirange, py::array_t<double> zrange, py::array_t<float> xyz_init, double m, double q, double vtotal, py::array_t<float> vtang,
-        py::array_t<double> tmax, double tol, py::array_t<float> dt_in, py::array_t<float> mu_in, int nparticles);
+        py::array_t<double> tmax, double tol, py::array_t<float> dt_in, py::array_t<float> mu_in, int nparticles, bool stellsym);
 
 template<typename T>
 vector<T> boozer_gpu_tracing(py::array_t<T> quad_pts, py::array_t<double> srange,
         py::array_t<double> trange, py::array_t<double> zrange, py::array_t<T> stz_init, double m, double q, double vtotal, py::array_t<T> vtang,
-        py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, double psi0, int nparticles, bool vacuum){
+        py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, double psi0, int nparticles, bool vacuum, bool stellsym){
+
+    set_stellsym(stellsym);
 
     // read data in from python
     // T* stz_init_arr = create_array(stz_init);
@@ -1662,11 +1684,11 @@ vector<T> boozer_gpu_tracing(py::array_t<T> quad_pts, py::array_t<double> srange
 
 template vector<double> boozer_gpu_tracing<double>(py::array_t<double> quad_pts, py::array_t<double> srange,
         py::array_t<double> trange, py::array_t<double> zrange, py::array_t<double> stz_init, double m, double q, double vtotal, py::array_t<double> vtang,
-        py::array_t<double> tmax, double tol, py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles, bool vacuum);
+        py::array_t<double> tmax, double tol, py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles, bool vacuum, bool stellsym);
 
 template vector<float> boozer_gpu_tracing<float>(py::array_t<float> quad_pts, py::array_t<double> srange,
         py::array_t<double> trange, py::array_t<double> zrange, py::array_t<float> stz_init, double m, double q, double vtotal, py::array_t<float> vtang,
-        py::array_t<double> tmax, double tol, py::array_t<float> dt_in, py::array_t<float> mu_in, double psi0, int nparticles, bool vacuum);
+        py::array_t<double> tmax, double tol, py::array_t<float> dt_in, py::array_t<float> mu_in, double psi0, int nparticles, bool vacuum, bool stellsym);
 
 // Collisional Cartesian tracing. Identical to cartesian_gpu_tracing apart
 // from uploading the background profiles and a seed, and reading the
@@ -1676,8 +1698,9 @@ template vector<float> boozer_gpu_tracing<float>(py::array_t<float> quad_pts, py
 vector<double> cartesian_collision_gpu_tracing(py::array_t<double> quad_pts, py::array_t<double> rrange,
         py::array_t<double> phirange, py::array_t<double> zrange, py::array_t<double> xyz_init, double m, double q, double vtotal, py::array_t<double> vtang,
         py::array_t<double> tmax, double tol, py::array_t<double> dt_in, int nparticles,
-        const vector<ThermalBackground>& backgrounds, unsigned long long rng_seed){
+        const vector<ThermalBackground>& backgrounds, unsigned long long rng_seed, bool stellsym){
 
+    set_stellsym(stellsym);
     py::array_t<double> mu_in = py::array_t<double>(nparticles);
     std::fill_n(mu_in.mutable_data(), nparticles, -1.0);
 
@@ -1695,8 +1718,9 @@ vector<double> cartesian_collision_gpu_tracing(py::array_t<double> quad_pts, py:
 vector<double> boozer_collision_gpu_tracing(py::array_t<double> quad_pts, py::array_t<double> srange,
         py::array_t<double> trange, py::array_t<double> zrange, py::array_t<double> stz_init, double m, double q, double vtotal, py::array_t<double> vtang,
         py::array_t<double> tmax, double tol, py::array_t<double> dt_in, double psi0, int nparticles,
-        const vector<ThermalBackground>& backgrounds, bool vacuum, unsigned long long rng_seed){
+        const vector<ThermalBackground>& backgrounds, bool vacuum, unsigned long long rng_seed, bool stellsym){
 
+    set_stellsym(stellsym);
     double inv_psi0_charge = 1.0 / (psi0*q);
     double inv_psi0 = 1.0 / psi0;
     gpuErrchk(cudaMemcpyToSymbol(psi0_d, &psi0, sizeof(double)));
@@ -1724,6 +1748,7 @@ vector<T> boozer_saw_gpu_tracing(py::array_t<T> quad_pts, py::array_t<double> sr
         double saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<T> saw_phihats, int saw_nharmonics,
         py::array_t<T> stz_init, double m, double q, double vtotal, py::array_t<T> vtang, py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, double psi0, int nparticles){
 
+    set_stellsym(true);  // the SAW table only covers theta <= pi
     //  read data in from python
     T* stz_init_arr = create_array(stz_init);
     double* saw_srange_arr = create_array(saw_srange);
@@ -1794,6 +1819,7 @@ vector<T> boozer_saw_nok_gpu_tracing(py::array_t<T> quad_pts, py::array_t<double
         double saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<T> saw_phihats, int saw_nharmonics,
         py::array_t<T> stz_init, double m, double q, double vtotal, py::array_t<T> vtang, py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, double psi0, int nparticles){
 
+    set_stellsym(true);  // the SAW table only covers theta <= pi
     //  read data in from python
     T* stz_init_arr = create_array(stz_init);
     double* saw_srange_arr = create_array(saw_srange);
@@ -1972,7 +1998,8 @@ __global__ void test_gpu_interpolation_kernel(T* quad_pts, T* loc, T* out, T* de
 
 
 template<typename T>
-py::array_t<T> test_gpu_interpolation(py::array_t<T> quad_pts, py::array_t<double> x1_range, py::array_t<double> x2_range, py::array_t<double> x3_range, py::array_t<T> loc, std::string rhs, int n_points){
+py::array_t<T> test_gpu_interpolation(py::array_t<T> quad_pts, py::array_t<double> x1_range, py::array_t<double> x2_range, py::array_t<double> x3_range, py::array_t<T> loc, std::string rhs, int n_points, bool stellsym){
+    set_stellsym(stellsym);
     // read data in from python
     T* quadpts_arr = create_array<T>(quad_pts);
     double* x1_range_arr = create_array(x1_range);
@@ -2092,8 +2119,8 @@ py::array_t<T> test_gpu_interpolation(py::array_t<T> quad_pts, py::array_t<doubl
 }
 
 // compile for desired types
-template py::array_t<double> test_gpu_interpolation<double>(py::array_t<double> quad_pts, py::array_t<double> x1_range, py::array_t<double> x2_range, py::array_t<double> x3_range, py::array_t<double> loc, std::string rhs, int n_points);
-template py::array_t<float> test_gpu_interpolation<float>(py::array_t<float> quad_pts, py::array_t<double> x1_range, py::array_t<double> x2_range, py::array_t<double> x3_range, py::array_t<float> loc, std::string rhs, int n_points);
+template py::array_t<double> test_gpu_interpolation<double>(py::array_t<double> quad_pts, py::array_t<double> x1_range, py::array_t<double> x2_range, py::array_t<double> x3_range, py::array_t<double> loc, std::string rhs, int n_points, bool stellsym);
+template py::array_t<float> test_gpu_interpolation<float>(py::array_t<float> quad_pts, py::array_t<double> x1_range, py::array_t<double> x2_range, py::array_t<double> x3_range, py::array_t<float> loc, std::string rhs, int n_points, bool stellsym);
 
 template<typename T, RHS id, typename... Args>
 __global__ void test_gpu_derivs_kernel(T* quad_pts, T* init_pos, T* time, T* out, T* derivs, T* mu, T* dt, T* dtmax, int n_points, Args... args){
@@ -2144,6 +2171,7 @@ template<typename T, RHS id, typename... Args>
 py::array_t<T> test_gpu_derivatives(py::array_t<T> quad_pts, py::array_t<double> x1_range, py::array_t<double> x2_range, py::array_t<double> x3_range,
                                  py::array_t<T> loc, py::array_t<T> vpar, py::array_t<T> time, double v_total, double m, double q, int n_points, Args... args){
 
+    set_stellsym(true);  // the derivative tests use half-domain tables
     T* quadpts_arr = create_array<T>(quad_pts);
     double* x1_range_arr = create_array<double>(x1_range);
     double* x2_range_arr = create_array<double>(x2_range);
@@ -2487,6 +2515,7 @@ vector<double> test_gpu_timestep(py::array_t<double> quad_pts, py::array_t<doubl
         py::array_t<double> x2_range, py::array_t<double> x3_range, py::array_t<double> loc_init, double m, double q, double vtotal, py::array_t<double> vtang,
         double tol, int nparticles, Args... args){
 
+    set_stellsym(true);  // the timestep tests use half-domain tables
     //  read data in from python
     double* loc_init_arr = create_array(loc_init);
     double* vtang_arr = create_array(vtang);

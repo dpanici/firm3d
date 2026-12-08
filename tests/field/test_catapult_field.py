@@ -3,7 +3,11 @@ from pathlib import Path
 
 import numpy as np
 
-from firm3d.catapult.field import CatapultBoozerField, CatapultPerturbedBoozerField
+from firm3d.catapult.field import (
+    CatapultBoozerField,
+    CatapultCartesianField,
+    CatapultPerturbedBoozerField,
+)
 from firm3d.catapult.tracing import (
     save_trajectories_boozer_gpu,
     trace_particles_boozer_gpu,
@@ -17,10 +21,14 @@ from firm3d.field.boozermagneticfield import (
 from firm3d.field.tracing import trace_particles_boozer
 from firm3d.saw.ae3d import AE3DEigenvector
 
+from .cylindrical_test_fields import torus_field
+
 TEST_DIR = (Path(__file__).parent / ".." / "test_files").resolve()
 EXAMPLES_DIR = (Path(__file__).parent / ".." / ".." / "examples").resolve()
 filename_vac = str(TEST_DIR / "boozmn_LandremanPaul2021_QA_lowres.nc")
 filename_mhd = str(TEST_DIR / "boozmn_n3are_R7.75B5.7.nc")
+# not stellarator symmetric
+filename_lasym = str(TEST_DIR / "boozmn_LandremanSenguptaPlunk_section5p3.nc")
 filename_ae = str(EXAMPLES_DIR / "tracing_with_AE" / "ae.npy")
 
 RESOLUTION = (2, 3, 4)
@@ -79,6 +87,39 @@ class TestCatapultBoozerField(unittest.TestCase):
         self.assertFalse(cfield.vacuum)
         self.assertEqual(cfield.field_type, "")
 
+    def test_stellsym(self):
+        ns, ntheta, nzeta = RESOLUTION
+        # a symmetric field tabulates theta in [0, pi] by default
+        half = CatapultBoozerField(self.field, *RESOLUTION)
+        self.assertTrue(half.stellsym)
+        self.assertEqual(half.trange, (0, np.pi, 3 * ntheta + 1))
+        # and [0, 2 pi] without symmetry, with twice the cells, whose first
+        # half are those of the symmetric table
+        full = CatapultBoozerField(self.field, *RESOLUTION, stellsym=False)
+        self.assertFalse(full.stellsym)
+        self.assertEqual(full.trange, (0, 2 * np.pi, 3 * 2 * ntheta + 1))
+        ncols = half.quad_info.shape[1]
+        np.testing.assert_allclose(
+            full.quad_info.reshape(ns, 2 * ntheta, nzeta, ncols, 64)[:, :ntheta],
+            half.quad_info.reshape(ns, ntheta, nzeta, ncols, 64),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+
+        # a field without stellarator symmetry is tabulated over [0, 2 pi]
+        lasym = BoozerRadialInterpolant(
+            filename_lasym, 3, mpol=20, ntor=18, enforce_vacuum=True
+        )
+        self.assertFalse(lasym.stellsym)
+        cfield = CatapultBoozerField(lasym, *RESOLUTION)
+        self.assertFalse(cfield.stellsym)
+        self.assertEqual(cfield.trange, (0, 2 * np.pi, 3 * 2 * ntheta + 1))
+        # and forcing symmetry on it, which traces a symmetrized field, warns
+        with self.assertWarns(RuntimeWarning):
+            forced = CatapultBoozerField(lasym, *RESOLUTION, stellsym=True)
+        self.assertTrue(forced.stellsym)
+        self.assertEqual(forced.trange, (0, np.pi, 3 * ntheta + 1))
+
     def test_rejects(self):
         with self.assertRaises(ValueError):
             CatapultBoozerField(self.field, *RESOLUTION, precision="half")
@@ -122,6 +163,14 @@ class TestCatapultPerturbedBoozerField(unittest.TestCase):
         # an equilibrium belongs to CatapultBoozerField
         with self.assertRaises(TypeError):
             CatapultPerturbedBoozerField(self.field, *RESOLUTION)
+        self.assertTrue(CatapultPerturbedBoozerField(self.saw, *RESOLUTION).stellsym)
+
+    def test_rejects_asymmetric_equilibrium(self):
+        # the perturbed kernels only read theta <= pi
+        field = BoozerRadialInterpolant(filename_vac, 3, enforce_vacuum=True)
+        field.stellsym = False
+        with self.assertRaises(ValueError):
+            CatapultPerturbedBoozerField(get_saw(field), *RESOLUTION)
 
     def test_single_precision(self):
         double = CatapultPerturbedBoozerField(self.saw, *RESOLUTION)
@@ -197,6 +246,22 @@ class TestCatapultPerturbedBoozerField(unittest.TestCase):
             trace_particles_boozer_perturbed_gpu(
                 perturbed, stz, vpar, mus, forget_exact_path=False
             )
+
+
+class TestCatapultCartesianField(unittest.TestCase):
+    def test_stellsym(self):
+        # a grid over z >= 0 only can only be read with symmetry, which is
+        # then the default, and refuses to be read without it
+        half, surface = torus_field(n_cells=4, full_z=False)
+        self.assertTrue(CatapultCartesianField(half, surface).stellsym)
+        with self.assertRaises(ValueError):
+            CatapultCartesianField(half, surface, stellsym=False)
+
+        # a grid that covers z < 0 is read directly by default, which a field
+        # without stellarator symmetry needs, unless symmetry is asked for
+        full, surface = torus_field(Bx=0.1, n_cells=4)
+        self.assertFalse(CatapultCartesianField(full, surface).stellsym)
+        self.assertTrue(CatapultCartesianField(full, surface, stellsym=True).stellsym)
 
 
 if __name__ == "__main__":
