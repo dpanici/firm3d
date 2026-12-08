@@ -197,7 +197,8 @@ void init_tracing(py::module_ &m){
         py::arg("dt_in").noconvert(),
         py::arg("mu_in").noconvert(),
         py::arg("nparticles"),
-        py::arg("stellsym") = true
+        py::arg("stellsym") = true,
+        py::arg("vacuum") = true
         );
 
     m.def("cartesian_gpu_tracing", &cartesian_gpu_tracing<float>,
@@ -215,7 +216,8 @@ void init_tracing(py::module_ &m){
         py::arg("dt_in").noconvert(),
         py::arg("mu_in").noconvert(),
         py::arg("nparticles"),
-        py::arg("stellsym") = true
+        py::arg("stellsym") = true,
+        py::arg("vacuum") = true
         );
 
     m.def("boozer_gpu_tracing", &boozer_gpu_tracing<double>,
@@ -296,7 +298,8 @@ void init_tracing(py::module_ &m){
         py::arg("nparticles"),
         py::arg("backgrounds"),
         py::arg("rng_seed")=(unsigned long long)0,
-        py::arg("stellsym")=true
+        py::arg("stellsym")=true,
+        py::arg("vacuum")=true
     );
 
     m.def("boozer_saw_gpu_tracing", &boozer_saw_gpu_tracing<double>,

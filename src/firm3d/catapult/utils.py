@@ -286,6 +286,24 @@ def _GradAbsB_from_jacobian(B, jac, R):
     return GradAbsB
 
 
+def _curlB_from_jacobian(B, jac, R):
+    r"""
+    :math:`\nabla \times B` in physical cylindrical components, from B and
+    its Jacobian ``J[:, i, j]`` with respect to :math:`(R, \phi, Z)`:
+
+    * :math:`R^{-1} \partial_\phi B_Z - \partial_Z B_\phi`,
+    * :math:`\partial_Z B_R - \partial_R B_Z`,
+    * :math:`\partial_R B_\phi + B_\phi / R - R^{-1} \partial_\phi B_R`.
+    """
+    return np.column_stack(
+        (
+            jac[:, 2, 1] / R - jac[:, 1, 2],
+            jac[:, 0, 2] - jac[:, 2, 0],
+            jac[:, 1, 0] + B[:, 1] / R - jac[:, 0, 1] / R,
+        )
+    )
+
+
 def _desc_B_and_GradAbsB(field, rphiz, source_grid=None, chunk_size=None):
     """B and grad|B| of a DESC field, as simsopt's B_cyl and GradAbsB_cyl."""
     B, jac = _desc_B_and_jacobian(field, rphiz, source_grid, chunk_size)
@@ -302,6 +320,7 @@ def cartesian_interpolant(
     zrange=None,
     source_grid=None,
     chunk_size=None,
+    vacuum=True,
 ):
     r"""
     Set up a Cartesian (cylindrical) interpolant for GPU tracing.
@@ -332,6 +351,9 @@ def cartesian_interpolant(
         chunk_size: For a DESC field, and only for one, how many grid points
             are differentiated at once, which bounds the memory the evaluation
             of B and of its derivatives takes; None means 1000.
+        vacuum: If False, also tabulate :math:`\nabla \times B`
+            (:math:`= \mu_0 J`), which the full guiding-center equations
+            need. Only a DESC field provides it.
 
     Returns:
         r_range : (r_start, r_end, number of grid points in r)
@@ -339,14 +361,15 @@ def cartesian_interpolant(
         z_range : (z_start, z_end, number of grid points in z)
         cell_quad_pts : Interpolant data reordered for GPU access. Shape is
             ``(n_cells * 64, n_features)`` where columns contain the magnetic
-            field, gradient of |B|, the signed distance function, and, when
-            ``flux_label`` is given, the flux label values at the spline
-            quadrature nodes for each cell.
+            field, gradient of |B|, the signed distance function, curl B when
+            ``vacuum`` is False, and, when ``flux_label`` is given, the flux
+            label values at the spline quadrature nodes for each cell.
 
     Raises:
         ValueError: If a DESC field is given without rrange, phirange and
-            zrange, or with a malformed one; or if any of the DESC-only
-            arguments is given with a simsopt field.
+            zrange, or with a malformed one; if any of the DESC-only
+            arguments is given with a simsopt field; or if vacuum is False
+            for a field that is not a DESC field.
     """
     is_desc = _is_desc_field(field)
     if is_desc:
@@ -364,6 +387,10 @@ def cartesian_interpolant(
             raise ValueError(
                 f"{', '.join(given)} only apply to a DESC field; a simsopt "
                 "InterpolatedField is tabulated on its own grid"
+            )
+        if not vacuum:
+            raise ValueError(
+                "vacuum=False needs curl B, which is only computed for a DESC field"
             )
         grid = (field.r_range, field.phi_range, field.z_range)
     r_range, phi_range, z_range = ((a, b, 3 * n + 1) for a, b, n in grid)
@@ -384,7 +411,8 @@ def cartesian_interpolant(
 
     # Quantities to interpolate
     if is_desc:
-        B, GradAbsB = _desc_B_and_GradAbsB(field, quad_pts, source_grid, chunk_size)
+        B, jac = _desc_B_and_jacobian(field, quad_pts, source_grid, chunk_size)
+        GradAbsB = _GradAbsB_from_jacobian(B, jac, quad_pts[:, 0])
     else:
         field.set_points_cyl(quad_pts)
         B = field.B_cyl()
@@ -392,9 +420,10 @@ def cartesian_interpolant(
 
     signed_dist_vals = surface_classifier.evaluate_rphiz(quad_pts)
 
-    if flux_label is None:
-        quad_info = np.hstack((B, GradAbsB, signed_dist_vals))
-    else:
+    columns = [B, GradAbsB, signed_dist_vals]
+    if not vacuum:
+        columns.append(_curlB_from_jacobian(B, jac, quad_pts[:, 0]))
+    if flux_label is not None:
         s_vals = np.asarray(flux_label(quad_pts), dtype=float).reshape(-1)
         if s_vals.shape[0] != quad_pts.shape[0]:
             raise ValueError(
@@ -407,7 +436,8 @@ def cartesian_interpolant(
                 "grid; extend it smoothly beyond the last closed flux surface "
                 "(values above 1 are clamped by the profile lookup)"
             )
-        quad_info = np.hstack((B, GradAbsB, signed_dist_vals, s_vals[:, None]))
+        columns.append(s_vals[:, None])
+    quad_info = np.hstack(columns)
 
     # reorder for device memory accesses
     r_ncells = int((r_range[2] - 1) / 3)

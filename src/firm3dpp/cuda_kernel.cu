@@ -12,6 +12,8 @@ namespace py = pybind11;
 #include "collisions.h"
 #include <curand_kernel.h>
 #include <algorithm>
+#include <stdexcept>
+#include <string>
 
 #define THREADS_PER_BLOCK 32
 #define PARTICLES_PER_BLOCK 8
@@ -35,8 +37,11 @@ inline void gpuAssert(cudaError_t code, const char *file, int line, bool abort=t
 // the flux label in Cartesian coordinates, where the state does not carry
 // it). They are separate ids rather than a runtime flag so the collisionless
 // kernels keep their deriv and interpolant counts, and their occupancy.
+//
+// GC_Cartesian is GC_CartesianVacuum without the vacuum assumption: the full
+// guiding-center equations, which also read curl B from the table.
 
-enum class RHS {GC_CartesianVacuum, GC_BoozerVacuum, GC_Boozer, GC_BoozerVacuumSAW, GC_BoozerNoKSAW};
+enum class RHS {GC_CartesianVacuum, GC_Cartesian, GC_BoozerVacuum, GC_Boozer, GC_BoozerVacuumSAW, GC_BoozerNoKSAW};
 
 enum class CoordSys {Cartesian, Boozer};
 
@@ -45,7 +50,7 @@ template<RHS id>
 __host__ __device__ constexpr CoordSys map_rhs_to_coord(){
     if constexpr(id == RHS::GC_BoozerVacuum || id == RHS::GC_Boozer || id == RHS::GC_BoozerVacuumSAW || id == RHS::GC_BoozerNoKSAW){
         return CoordSys::Boozer;
-    } else if constexpr (id == RHS::GC_CartesianVacuum) {
+    } else if constexpr (id == RHS::GC_CartesianVacuum || id == RHS::GC_Cartesian) {
         return CoordSys::Cartesian;
     }
 }
@@ -54,6 +59,8 @@ template<RHS id, bool coll>
 __host__ __device__ constexpr int map_rhs_to_n_interpolants(){
     if constexpr(id == RHS::GC_CartesianVacuum){
         return 7 + (coll ? 1 : 0); // add a column for the flux label
+    } else if constexpr(id == RHS::GC_Cartesian){
+        return 10 + (coll ? 1 : 0); // curl B, then the flux label
     } else if constexpr(id == RHS::GC_BoozerVacuum){
         return 6;
     } else if constexpr(id == RHS::GC_Boozer){
@@ -72,7 +79,7 @@ template<RHS id, bool coll>
 __host__ __device__ constexpr int map_rhs_to_n_deriv_outputs(){
     if constexpr(id == RHS::GC_BoozerVacuum || id == RHS::GC_Boozer || id == RHS::GC_BoozerVacuumSAW || id == RHS::GC_BoozerNoKSAW){
         return 4 + (coll ? 1 : 0);
-    } else if constexpr(id == RHS::GC_CartesianVacuum){
+    } else if constexpr(id == RHS::GC_CartesianVacuum || id == RHS::GC_Cartesian){
         return 5 + (coll ? 2 : 0);
     }
 }
@@ -275,6 +282,72 @@ __device__ void rhs_GC_CartesianVacuum(T* __restrict__ derivs, const T* __restri
 
 }
 
+
+// calc_derivs implementation for guiding center cartesian tracing without the
+// vacuum assumption: the full guiding-center equations with E = 0,
+//     B*        = B + (m v_par / q) curl b,
+//     curl b    = curl B / |B| + B x grad|B| / |B|^2,
+//     B*_par    = b . B* = |B| + (m v_par / q) B . curl B / |B|^2,
+//     dX/dt     = (v_par B* + (m mu / q) b x grad|B|) / B*_par,
+//     dv_par/dt = -mu B* . grad|B| / B*_par,
+// with mu = v_perp^2 / (2 |B|), which reduce to rhs_GC_CartesianVacuum when
+// curl B = 0. The table holds B, grad|B|, the boundary distance and curl B
+// (= mu0 J), in physical cylindrical components, then, with collisions, the
+// flux label. Under stellarator symmetry curl B transforms as B does.
+template <typename T, RHS id, bool coll, int deriv_id>
+__device__ void rhs_GC_Cartesian(T* __restrict__ derivs, const T* __restrict__ x_temp, const T* __restrict__ block_interpolants, const bool* __restrict__ symmetry_exploited, const T* __restrict__ mu){
+    constexpr int nout = map_rhs_to_n_deriv_outputs<id, coll>();
+
+    T x = x_temp[1*PARTICLES_PER_BLOCK];
+    T y = x_temp[2*PARTICLES_PER_BLOCK];
+    T v_par = x_temp[4*PARTICLES_PER_BLOCK];
+
+    T B_r = block_interpolants[0*PARTICLES_PER_BLOCK];
+    T B_phi = block_interpolants[1*PARTICLES_PER_BLOCK];
+    T B_z = block_interpolants[2*PARTICLES_PER_BLOCK];
+    T GradAbsB_r = block_interpolants[3*PARTICLES_PER_BLOCK];
+    T GradAbsB_phi = block_interpolants[4*PARTICLES_PER_BLOCK];
+    T GradAbsB_z = block_interpolants[5*PARTICLES_PER_BLOCK];
+    T CurlB_r = block_interpolants[7*PARTICLES_PER_BLOCK];
+    T CurlB_phi = block_interpolants[8*PARTICLES_PER_BLOCK];
+    T CurlB_z = block_interpolants[9*PARTICLES_PER_BLOCK];
+
+    T sign = symmetry_exploited[0] ? (T)-1.0 : (T)1.0;
+    B_r *= sign;
+    GradAbsB_phi *= sign;
+    GradAbsB_z *= sign;
+    CurlB_r *= sign;
+
+    T inv_r = rhypot(x, y);
+    T cos_phi = x*inv_r;
+    T sin_phi = y*inv_r;
+    const T B[3] = {cos_phi*B_r - sin_phi*B_phi, sin_phi*B_r + cos_phi*B_phi, B_z};
+    const T G[3] = {cos_phi*GradAbsB_r - sin_phi*GradAbsB_phi, sin_phi*GradAbsB_r + cos_phi*GradAbsB_phi, GradAbsB_z};
+    const T C[3] = {cos_phi*CurlB_r - sin_phi*CurlB_phi, sin_phi*CurlB_r + cos_phi*CurlB_phi, CurlB_z};
+
+    T AbsB = sqrt(B[0]*B[0] + B[1]*B[1] + B[2]*B[2]);
+    T inv_AbsB = T(1.0)/AbsB;
+    const T BxG[3] = {B[1]*G[2] - B[2]*G[1], B[2]*G[0] - B[0]*G[2], B[0]*G[1] - B[1]*G[0]};
+    T rho_par = T(mass_d)*v_par/T(charge_d);
+    T Bstar[3];
+    for(int i=0; i<3; ++i){
+        Bstar[i] = B[i] + rho_par*inv_AbsB*(C[i] + BxG[i]*inv_AbsB);
+    }
+    T Bstar_par = AbsB + rho_par*(B[0]*C[0] + B[1]*C[1] + B[2]*C[2])*inv_AbsB*inv_AbsB;
+    T inv_Bstar_par = T(1.0)/Bstar_par;
+    T fak_mu = T(mass_d)*mu[0]*inv_AbsB/T(charge_d); // (m mu / q) b x grad|B| = fak_mu B x grad|B|
+
+    for(int i=0; i<3; ++i){
+        derivs[(nout*deriv_id + i)*PARTICLES_PER_BLOCK] = (v_par*Bstar[i] + fak_mu*BxG[i])*inv_Bstar_par;
+    }
+    derivs[(nout*deriv_id + 3)*PARTICLES_PER_BLOCK] = -mu[0]*(Bstar[0]*G[0] + Bstar[1]*G[1] + Bstar[2]*G[2])*inv_Bstar_par;
+    derivs[(nout*deriv_id + 4)*PARTICLES_PER_BLOCK] = block_interpolants[6*PARTICLES_PER_BLOCK]; // boundary dist fn
+
+    if constexpr (coll){
+        derivs[(nout*deriv_id + 5)*PARTICLES_PER_BLOCK] = AbsB;
+        derivs[(nout*deriv_id + 6)*PARTICLES_PER_BLOCK] = block_interpolants[10*PARTICLES_PER_BLOCK]; // flux label
+    }
+}
 
 // calc_derivs implementation for guiding center boozer vacuum tracing
 template <typename T, RHS id, bool coll, int deriv_id>
@@ -703,6 +776,8 @@ __device__ void calc_derivs(T* __restrict__ derivs, const T* __restrict__ quadpt
     if(threadIdx.x < PARTICLES_PER_BLOCK && is_valid[threadIdx.x]){
         if constexpr (id == RHS::GC_CartesianVacuum){
             rhs_GC_CartesianVacuum<T, id, coll, deriv_id>(derivs, x_temp, block_interpolants + threadIdx.x, symmetry_exploited, mu);
+        } else if constexpr (id == RHS::GC_Cartesian){
+            rhs_GC_Cartesian<T, id, coll, deriv_id>(derivs, x_temp, block_interpolants + threadIdx.x, symmetry_exploited, mu);
         } else if constexpr(id == RHS::GC_BoozerVacuum){
             rhs_GC_BoozerVacuum<T, id, coll, deriv_id>(derivs, x_temp, block_interpolants + threadIdx.x, symmetry_exploited, mu);
         } else if constexpr(id == RHS::GC_Boozer){
@@ -1625,21 +1700,40 @@ vector<T> gpu_tracing(py::array_t<T> quad_pts, py::array_t<double> x1_range, py:
     return particle_output;
 }
 
+// The Cartesian table is (cells, columns, 64). Refuse one whose column count
+// is not what the rhs reads, which it would otherwise read out of stride.
+template<typename T, RHS id, bool coll>
+static void check_cartesian_columns(const py::array_t<T>& quad_pts){
+    constexpr int expected = map_rhs_to_n_interpolants<id, coll>();
+    if (quad_pts.ndim() != 3 || quad_pts.shape(1) != expected) {
+        throw std::invalid_argument(
+            "the Cartesian table must have " + std::to_string(expected) + " columns for "
+            + (id == RHS::GC_Cartesian ? "vacuum=false (B, grad|B|, distance, curl B" : "vacuum=true (B, grad|B|, distance")
+            + (coll ? ", flux label)" : ")") + ", got "
+            + (quad_pts.ndim() == 3 ? std::to_string(quad_pts.shape(1)) : std::string("an array of dimension ") + std::to_string(quad_pts.ndim())));
+    }
+}
+
 template<typename T>
 vector<T> cartesian_gpu_tracing(py::array_t<T> quad_pts, py::array_t<double> rrange,
         py::array_t<double> phirange, py::array_t<double> zrange, py::array_t<T> xyz_init, double m, double q, double vtotal, py::array_t<T> vtang,
-        py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, int nparticles, bool stellsym){
+        py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, int nparticles, bool stellsym, bool vacuum){
             set_stellsym(stellsym);
-            return gpu_tracing<T, RHS::GC_CartesianVacuum, false>(quad_pts, rrange, phirange, zrange, xyz_init, m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, nparticles);
+            if (vacuum) {
+                check_cartesian_columns<T, RHS::GC_CartesianVacuum, false>(quad_pts);
+                return gpu_tracing<T, RHS::GC_CartesianVacuum, false>(quad_pts, rrange, phirange, zrange, xyz_init, m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, nparticles);
+            }
+            check_cartesian_columns<T, RHS::GC_Cartesian, false>(quad_pts);
+            return gpu_tracing<T, RHS::GC_Cartesian, false>(quad_pts, rrange, phirange, zrange, xyz_init, m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, nparticles);
         }
 
 template vector<double> cartesian_gpu_tracing<double>(py::array_t<double> quad_pts, py::array_t<double> rrange,
         py::array_t<double> phirange, py::array_t<double> zrange, py::array_t<double> xyz_init, double m, double q, double vtotal, py::array_t<double> vtang,
-        py::array_t<double> tmax, double tol, py::array_t<double> dt_in, py::array_t<double> mu_in, int nparticles, bool stellsym);
+        py::array_t<double> tmax, double tol, py::array_t<double> dt_in, py::array_t<double> mu_in, int nparticles, bool stellsym, bool vacuum);
 
 template vector<float> cartesian_gpu_tracing<float>(py::array_t<float> quad_pts, py::array_t<double> rrange,
         py::array_t<double> phirange, py::array_t<double> zrange, py::array_t<float> xyz_init, double m, double q, double vtotal, py::array_t<float> vtang,
-        py::array_t<double> tmax, double tol, py::array_t<float> dt_in, py::array_t<float> mu_in, int nparticles, bool stellsym);
+        py::array_t<double> tmax, double tol, py::array_t<float> dt_in, py::array_t<float> mu_in, int nparticles, bool stellsym, bool vacuum);
 
 template<typename T>
 vector<T> boozer_gpu_tracing(py::array_t<T> quad_pts, py::array_t<double> srange,
@@ -1692,21 +1786,29 @@ template vector<float> boozer_gpu_tracing<float>(py::array_t<float> quad_pts, py
 
 // Collisional Cartesian tracing. Identical to cartesian_gpu_tracing apart
 // from uploading the background profiles and a seed, and reading the
-// 8-column quad-point layout whose last column is the flux label the
-// profiles are parametrized by. mu is always the kernel's to derive, since
-// collisions change it and a run cannot be continued from an earlier one.
+// quad-point layout whose last column is the flux label the profiles are
+// parametrized by. mu is always the kernel's to derive, since collisions
+// change it and a run cannot be continued from an earlier one.
 vector<double> cartesian_collision_gpu_tracing(py::array_t<double> quad_pts, py::array_t<double> rrange,
         py::array_t<double> phirange, py::array_t<double> zrange, py::array_t<double> xyz_init, double m, double q, double vtotal, py::array_t<double> vtang,
         py::array_t<double> tmax, double tol, py::array_t<double> dt_in, int nparticles,
-        const vector<ThermalBackground>& backgrounds, unsigned long long rng_seed, bool stellsym){
+        const vector<ThermalBackground>& backgrounds, unsigned long long rng_seed, bool stellsym, bool vacuum){
 
+    if (vacuum) {
+        check_cartesian_columns<double, RHS::GC_CartesianVacuum, true>(quad_pts);
+    } else {
+        check_cartesian_columns<double, RHS::GC_Cartesian, true>(quad_pts);
+    }
     set_stellsym(stellsym);
     py::array_t<double> mu_in = py::array_t<double>(nparticles);
     std::fill_n(mu_in.mutable_data(), nparticles, -1.0);
 
     double* owned = upload_collision_backgrounds(backgrounds, rng_seed);
-    vector<double> results = gpu_tracing<double, RHS::GC_CartesianVacuum, true>(
-        quad_pts, rrange, phirange, zrange, xyz_init, m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, nparticles);
+    vector<double> results = vacuum
+        ? gpu_tracing<double, RHS::GC_CartesianVacuum, true>(
+            quad_pts, rrange, phirange, zrange, xyz_init, m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, nparticles)
+        : gpu_tracing<double, RHS::GC_Cartesian, true>(
+            quad_pts, rrange, phirange, zrange, xyz_init, m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, nparticles);
     release_collision_backgrounds(owned);
     return results;
 }
@@ -1922,10 +2024,13 @@ __device__ void account_for_symmetry(T* interpolants, bool* symmetry_exploited){
 template<typename T, RHS id, int n>
 __device__ void account_for_symmetry_rhs(T* interpolants, bool* symmetry_exploited){
     if(!symmetry_exploited[threadIdx.x]) return;
-    if constexpr (id == RHS::GC_CartesianVacuum){
+    if constexpr (id == RHS::GC_CartesianVacuum || id == RHS::GC_Cartesian){
         interpolants[0] *= T(-1.0);
         interpolants[4] *= T(-1.0);
         interpolants[5] *= T(-1.0);
+        if constexpr (id == RHS::GC_Cartesian){
+            interpolants[7] *= T(-1.0); // curl B, radial
+        }
     } else if constexpr (id == RHS::GC_BoozerVacuum || id == RHS::GC_BoozerVacuumSAW){
         // Only theta/zeta derivatives flip sign
         interpolants[2] *= T(-1.0);
@@ -2009,7 +2114,7 @@ py::array_t<T> test_gpu_interpolation(py::array_t<T> quad_pts, py::array_t<doubl
 
     // map input data
     // Cartesian Coordinates
-    if(rhs == "cartesian_vacuum"){
+    if(rhs == "cartesian_vacuum" || rhs == "cartesian"){
         for(int i=0; i<n_points; ++i){
             T x = loc_arr[3*i] * cos(loc_arr[3*i + 1]);
             T y = loc_arr[3*i] * sin(loc_arr[3*i + 1]);
@@ -2033,6 +2138,8 @@ py::array_t<T> test_gpu_interpolation(py::array_t<T> quad_pts, py::array_t<doubl
     int n;
     if(rhs == "cartesian_vacuum"){
         n = 7;
+    } else if(rhs == "cartesian"){
+        n = 10;
     } else if(rhs == "boozer_vacuum"){
         n = 6;
     } else if(rhs == "boozer_saw_vacuum" || rhs == "boozer_saw_nok"){
@@ -2098,6 +2205,8 @@ py::array_t<T> test_gpu_interpolation(py::array_t<T> quad_pts, py::array_t<doubl
 
     if(rhs == "cartesian_vacuum"){
         test_gpu_interpolation_kernel<T, RHS::GC_CartesianVacuum, 7><<<nblks, nthreads>>>(quadpts_d, loc_d, out_d, derivs_d, dt_d, t_d, n_points);
+    } else if(rhs == "cartesian") {
+        test_gpu_interpolation_kernel<T, RHS::GC_Cartesian, 10><<<nblks, nthreads>>>(quadpts_d, loc_d, out_d, derivs_d, dt_d, t_d, n_points);
     } else if(rhs == "boozer_vacuum") {
         test_gpu_interpolation_kernel<T, RHS::GC_BoozerVacuum, 6><<<nblks, nthreads>>>(quadpts_d, loc_d, out_d, derivs_d, dt_d, t_d, n_points);
     } else if(rhs == "boozer_saw_vacuum" || rhs == "boozer_saw_nok") {

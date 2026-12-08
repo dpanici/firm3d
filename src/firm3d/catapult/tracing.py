@@ -169,6 +169,7 @@ def _launch_cartesian(
         mu_in=mu,
         nparticles=nparticles,
         stellsym=cfield.stellsym,
+        vacuum=getattr(cfield, "vacuum", True),
     )
     return np.asarray(out, dtype=dtype).reshape(nparticles, 7)
 
@@ -843,6 +844,7 @@ def _launch_cartesian_collision(
         backgrounds=backgrounds,
         rng_seed=int(rng_seed),
         stellsym=cfield.stellsym,
+        vacuum=getattr(cfield, "vacuum", True),
     )
     return np.asarray(out, dtype=np.float64).reshape(nparticles, 8)
 

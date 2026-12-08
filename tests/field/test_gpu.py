@@ -65,8 +65,11 @@ from firm3d.trajectory_helpers import compute_loss_fraction
 
 from .cylindrical_test_fields import (
     HAS_DESC,
+    Tokamak,
     desc_analytic_field,
     desc_ripple_coils,
+    desc_vacuum_field,
+    rphiz_of,
     rphiz_to_xyz,
     sample_inside,
     torus_field,
@@ -1775,6 +1778,140 @@ class TestGPUDESCCartesianField(unittest.TestCase):
         # measured: 4.5e-5, and 2.2 for the control
         self.assertLess(err["table"], 2e-4, f"relative energy error {err['table']:.2e}")
         self.assertGreater(err["control"], 100 * err["table"])
+
+
+@unittest.skipUnless(HAS_CUDA and HAS_DESC, "CUDA or DESC not available")
+class TestGPUCartesianFullGC(unittest.TestCase):
+    """
+    The full guiding-center equations in Cartesian coordinates
+    (vacuum=False), which read curl B from the table.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tokamak = Tokamak(beta=1.0)
+        _, cls.surface = torus_field()
+        grid = {
+            "rrange": (3.5, 6.5, 16),
+            "phirange": (0, 2 * np.pi / 8, 2),
+            "zrange": (-1.5, 1.5, 16),
+        }
+        field = cls.tokamak.desc()
+        cls.cfields = {
+            vacuum: CatapultCartesianField(field, cls.surface, vacuum=vacuum, **grid)
+            for vacuum in (True, False)
+        }
+
+    @staticmethod
+    def _trace(cfield, xyz, vpar, Ekin, tmax):
+        return final_states(
+            trace_particles_cartesian_gpu(
+                cfield,
+                xyz,
+                vpar,
+                tmax=tmax,
+                mass=MASS,
+                charge=CHARGE,
+                Ekin=Ekin,
+                tol=1e-9,
+                forget_exact_path=True,
+            )[0],
+            boozer=False,
+        )
+
+    def test_curl_B_is_read_back(self):
+        rphiz = sample_inside(2000, fill=0.9, seed=8)
+
+        def interpolate(cfield, rhs):
+            return firm3dpp.test_gpu_interpolation(
+                cfield.quad_info,
+                cfield.rrange,
+                cfield.phirange,
+                cfield.zrange,
+                np.array(rphiz, order="C"),
+                rhs,
+                rphiz.shape[0],
+                stellsym=cfield.stellsym,
+            ).reshape(rphiz.shape[0], -1)
+
+        vacuum = interpolate(self.cfields[True], "cartesian_vacuum")
+        full = interpolate(self.cfields[False], "cartesian")
+        np.testing.assert_allclose(full[:, :7], vacuum[:, :7], rtol=1e-12, atol=1e-12)
+        curl = self.tokamak.curl_B(rphiz)
+        err = np.max(np.abs(full[:, 7:10] - curl)) / np.max(np.abs(curl))
+        self.assertLess(err, 1e-5, f"curl B interpolation error {err:.2e}")
+
+    def test_canonical_momentum_is_conserved(self):
+        # in an axisymmetric field with a plasma current, the full equations
+        # conserve P_phi = q psi + m v_par R b_phi; the vacuum equations, which
+        # drop curl B, do not once the current has a poloidal part
+        Ekin = 0.1 * ENERGY
+        vtotal = np.sqrt(2 * Ekin / MASS)
+        rng = np.random.default_rng(3)
+        rphiz = sample_inside(128, fill=0.5, seed=3)
+        vpar = rng.uniform(-vtotal, vtotal, rphiz.shape[0])
+        P0 = self.tokamak.P_phi(rphiz, vpar, CHARGE / MASS)
+        mu = (vtotal**2 - vpar**2) / (2 * np.linalg.norm(self.tokamak.B(rphiz), axis=1))
+        tmax = 1e-5  # about a poloidal transit
+        err = {}
+        for vacuum, cfield in self.cfields.items():
+            out = self._trace(cfield, rphiz_to_xyz(rphiz), vpar, Ekin, tmax)
+            final = rphiz_of(out[:, 1:4])
+            P = self.tokamak.P_phi(final, out[:, 4], CHARGE / MASS)
+            err[vacuum] = np.max(np.abs(P - P0)) / (vtotal * self.tokamak.R0)
+            if not vacuum:
+                self.assertGreater(np.median(out[:, 0]), 0.5 * tmax, "orbits too short")
+                AbsB = np.linalg.norm(self.tokamak.B(final), axis=1)
+                energy = 0.5 * out[:, 4] ** 2 + mu * AbsB
+                E_err = np.max(np.abs(energy / (0.5 * vtotal**2) - 1))
+                self.assertLess(E_err, 1e-5, f"relative energy error {E_err:.2e}")
+        self.assertLess(err[False], 1e-5, f"full equations: dP_phi {err[False]:.2e}")
+        self.assertGreater(
+            err[True],
+            100 * err[False],
+            f"the vacuum equations conserve P_phi as well as the full ones "
+            f"({err[True]:.2e} against {err[False]:.2e}); the current is not "
+            f"what is being tested",
+        )
+
+    def test_the_table_must_match_the_equations(self):
+        # with the wrong number of columns the kernel would read the table out
+        # of stride, so the tracer checks it against the equations asked for
+        xyz = rphiz_to_xyz(sample_inside(4, fill=0.5, seed=9))
+        for vacuum, cfield in self.cfields.items():
+            mismatched = copy.copy(cfield)
+            mismatched.vacuum = not vacuum
+            refused = self.assertRaisesRegex(ValueError, "columns")
+            with self.subTest(table_vacuum=vacuum), refused:
+                self._trace(mismatched, xyz, np.zeros(4), 0.1 * ENERGY, 1e-8)
+
+    def test_without_current_the_full_equations_are_the_vacuum_ones(self):
+        # curl B vanishes up to round-off in a vacuum field, and with it the
+        # terms the full equations add
+        grid = {
+            "rrange": (3.5, 6.5, 8),
+            "phirange": (0, 2 * np.pi, 16),
+            "zrange": (-1.5, 1.5, 8),
+        }
+        field = desc_vacuum_field()
+        cfields = {
+            vacuum: CatapultCartesianField(field, self.surface, vacuum=vacuum, **grid)
+            for vacuum in (True, False)
+        }
+        self.assertLess(np.max(np.abs(cfields[False].quad_info[:, 7:10])), 1e-12)
+        vtotal = np.sqrt(2 * ENERGY / MASS)
+        rng = np.random.default_rng(4)
+        xyz = rphiz_to_xyz(sample_inside(128, fill=0.6, seed=4))
+        vpar = rng.uniform(-vtotal, vtotal, xyz.shape[0])
+        vacuum, full = (
+            self._trace(cfields[vacuum], xyz, vpar, ENERGY, 2e-7)
+            for vacuum in (True, False)
+        )
+        # end times 1e-6 t = 2e-13 s apart leave the positions up to the
+        # 2.6 um an alpha moves in that time apart
+        assert_same_traces(
+            self, full, vacuum, rtol=1e-6, atol=1e-5, time_rtol=1e-6, min_fraction=0.9
+        )
 
 
 if __name__ == "__main__":

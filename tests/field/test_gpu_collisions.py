@@ -58,6 +58,8 @@ from firm3d.util.constants import (
     FUSION_ALPHA_PARTICLE_ENERGY as ENERGY,
 )
 
+from .cylindrical_test_fields import HAS_DESC, Tokamak, torus_field
+
 HAS_CUDA = hasattr(firm3dpp, "test_gpu_interpolation")
 
 RES = 15  # interpolant resolution shared by the tests
@@ -811,6 +813,146 @@ class TestGPUCollisionsCartesian(unittest.TestCase):
             0.05,
             f"mean flux label disagrees: Boozer {s_booz:.3f}, Cartesian {s_cart:.3f}",
         )
+
+
+@unittest.skipUnless(HAS_CUDA and HAS_DESC, "CUDA or DESC not available")
+class TestGPUCollisionsCartesianFullGC(unittest.TestCase):
+    """
+    The collisional Cartesian kernel with the full guiding-center equations
+    (vacuum=False), whose table carries curl B before the flux label.
+    """
+
+    def test_orbit_and_flux_label(self):
+        tokamak = Tokamak()
+        _, surface = torus_field()
+        a = surface.a
+
+        def label(rphiz):
+            return tokamak.psi(rphiz) / (0.5 * tokamak.k * tokamak.R0 * a**2)
+
+        grid = {
+            "rrange": (3.5, 6.5, 16),
+            "phirange": (0, 2 * np.pi / 8, 2),
+            "zrange": (-1.5, 1.5, 16),
+        }
+        field = tokamak.desc()
+        plain = CatapultCartesianField(field, surface, vacuum=False, **grid)
+        labelled = CatapultCartesianField(
+            field, surface, vacuum=False, flux_label=label, **grid
+        )
+
+        # 0.1 v_alpha stays within centimeters of its flux surface
+        Ekin = 0.01 * ENERGY
+        vtotal = np.sqrt(2 * Ekin / MASS)
+        n_deep, n_shallow = 64, 64
+        rng = np.random.default_rng(0)
+        r = (
+            np.concatenate(
+                (rng.uniform(0.0, 0.4, n_deep), rng.uniform(0.8, 0.9, n_shallow))
+            )
+            * a
+        )
+        theta = rng.uniform(0, 2 * np.pi, r.size)
+        phi = rng.uniform(0, 2 * np.pi, r.size)
+        rphiz = np.column_stack(
+            (tokamak.R0 + r * np.cos(theta), phi, r * np.sin(theta))
+        )
+        xyz = rphiz_to_xyz(rphiz)
+        vpar = 0.5 * vtotal * np.ones(r.size)
+        kw = {"mass": MASS, "charge": CHARGE, "Ekin": Ekin, "tol": 1e-8}
+        tmax = 1e-6
+
+        # zero density: the collisional kernel follows the collisionless one,
+        # compared at the times the collisionless one reached
+        without = final_states(
+            trace_particles_cartesian_gpu(
+                plain, xyz, vpar, tmax=tmax, forget_exact_path=True, **kw
+            )[0]
+        )
+        no_kick = trace_particles_cartesian_with_collisions_gpu(
+            labelled,
+            xyz,
+            vpar,
+            backgrounds=zero_background(),
+            rng_seed=0,
+            tmax=without[:, 0],
+            **kw,
+        )
+        done = without[:, 0] >= tmax
+        self.assertGreater(np.mean(done), 0.9, "too many particles lost to compare")
+        same = (
+            np.linalg.norm(no_kick[done, 1:4] - without[done, 1:4], axis=1) < 1e-6
+        ) & (np.abs(no_kick[done, 4] - without[done, 4]) < 1e-6 * vtotal)
+        self.assertGreater(
+            np.mean(same),
+            0.9,
+            f"only {np.mean(same):.2f} of the zero-density ensemble follows the "
+            f"collisionless full-equation orbit",
+        )
+
+        # a background inside s < 0.5 only: the deep markers collide, the
+        # shallow ones must not, which they would if the kick read the label
+        # from any other column
+        bg = ThermalBackground(
+            n_profile=lambda s: 1e21 if s < 0.5 else 0.0,
+            T_profile=lambda s: 1e3,
+            mass=2 * PROTON_MASS,
+            charge=ELEMENTARY_CHARGE,
+        )
+        out = trace_particles_cartesian_with_collisions_gpu(
+            labelled, xyz, vpar, backgrounds=bg, rng_seed=0, tmax=tmax, **kw
+        )
+        control = trace_particles_cartesian_with_collisions_gpu(
+            labelled,
+            xyz,
+            vpar,
+            backgrounds=zero_background(),
+            rng_seed=0,
+            tmax=tmax,
+            **kw,
+        )
+        self.assertTrue(np.all(np.isfinite(out)), "non-finite GPU results")
+        moved = np.mean(np.abs(out[:n_deep, 5] - vtotal) > 1e-6 * vtotal)
+        self.assertGreater(moved, 0.9, f"only {moved:.2f} of the deep markers collided")
+        untouched = np.all(
+            np.isclose(out[n_deep:], control[n_deep:], rtol=1e-12, atol=0), axis=1
+        )
+        self.assertGreater(
+            np.mean(untouched),
+            0.9,
+            f"only {np.mean(untouched):.2f} of the shallow markers are untouched",
+        )
+
+    def test_the_table_must_match_the_equations(self):
+        # with the wrong number of columns the kernel would read the table out
+        # of stride, so the tracer checks it against the equations asked for
+        tokamak = Tokamak()
+        _, surface = torus_field()
+        grid = {
+            "rrange": (3.5, 6.5, 2),
+            "phirange": (0, 2 * np.pi / 8, 2),
+            "zrange": (-1.5, 1.5, 2),
+        }
+        xyz = rphiz_to_xyz(np.array([[5.2, 0.0, 0.0]]))
+        for vacuum in (True, False):
+            cfield = CatapultCartesianField(
+                tokamak.desc(), surface, vacuum=vacuum, flux_label=tokamak.psi, **grid
+            )
+            cfield.vacuum = not vacuum
+            refused = self.assertRaisesRegex(ValueError, "columns")
+            with self.subTest(table_vacuum=vacuum), refused:
+                trace_particles_cartesian_with_collisions_gpu(
+                    cfield,
+                    xyz,
+                    np.zeros(1),
+                    backgrounds=zero_background(),
+                    rng_seed=0,
+                    tmax=1e-8,
+                    mass=MASS,
+                    charge=CHARGE,
+                    Ekin=0.01 * ENERGY,
+                    tol=1e-8,
+                )
 
 
 if __name__ == "__main__":
