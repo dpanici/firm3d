@@ -30,6 +30,7 @@ except Exception:
 
 from firm3d.catapult.field import CatapultBoozerField, CatapultCartesianField
 from firm3d.catapult.tracing import (
+    _check_thermalization,
     trace_particles_boozer_gpu,
     trace_particles_boozer_with_collisions_gpu,
     trace_particles_cartesian_gpu,
@@ -811,6 +812,271 @@ class TestGPUCollisionsCartesian(unittest.TestCase):
             0.05,
             f"mean flux label disagrees: Boozer {s_booz:.3f}, Cartesian {s_cart:.3f}",
         )
+
+
+def cold_deuterium(T_eV=1e3, density=1e25):
+    """A dense, cold, flat deuterium background: alphas launched at tens of
+    keV thermalize in it within a fraction of a microsecond."""
+    return ThermalBackground(
+        n_profile=lambda s: density,
+        T_profile=lambda s: T_eV,
+        mass=2 * PROTON_MASS,
+        charge=ELEMENTARY_CHARGE,
+    )
+
+
+class TestThermalizationArguments(unittest.TestCase):
+    """The argument checks run before any kernel, so they need no GPU."""
+
+    def setUp(self):
+        self.ions = [cold_deuterium()._to_cpp()]
+        self.electrons = [
+            ThermalBackground(
+                n_profile=lambda s: 1e20,
+                T_profile=lambda s: 1e3,
+                mass=ELECTRON_MASS,
+                charge=-ELEMENTARY_CHARGE,
+            )._to_cpp()
+        ]
+
+    def test_off_and_valid_settings_are_accepted(self):
+        _check_thermalization(0.0, 0.0, self.ions)
+        _check_thermalization(0.0, 0.0, self.electrons)
+        _check_thermalization(200 * ELEMENTARY_CHARGE, 2.0, self.ions)
+        # an absolute floor needs no ion temperature
+        _check_thermalization(200 * ELEMENTARY_CHARGE, 0.0, self.electrons)
+
+    def test_negative_or_non_finite_thresholds_are_refused(self):
+        for bad in (-1.0, np.nan, np.inf):
+            with self.subTest(min_energy=bad), self.assertRaises(ValueError):
+                _check_thermalization(bad, 0.0, self.ions)
+            with self.subTest(min_thermal=bad), self.assertRaises(ValueError):
+                _check_thermalization(0.0, bad, self.ions)
+
+    def test_min_thermal_needs_an_ion_background(self):
+        with self.assertRaisesRegex(ValueError, "positively charged"):
+            _check_thermalization(0.0, 2.0, self.electrons)
+
+
+@unittest.skipUnless(HAS_CUDA, "CUDA support not available")
+class TestGPUThermalization(unittest.TestCase):
+    """
+    The ASCOT5-style thermalization stop: a marker whose kinetic energy drops
+    below max(min_energy, min_thermal * T_i) stops, is reported at t = tmax as
+    confined, and carries minus its thermalization time in the dt column.
+
+    The ensembles launch at 35 keV into 1 keV deuterium at 1e25 m^-3, where
+    every marker drops below 2 keV between 2.5e-8 and 1e-7 s, a twentieth of
+    tmax; with the stop off they relax to the thermal mean energy, 1.5 keV.
+    The profiles are flat, so the threshold is the same everywhere and a
+    marker that was not stopped must still be above it.
+    """
+
+    Ekin = 0.01 * ENERGY  # 35 keV
+    tmax = 2e-6
+    n = 256
+
+    def _trace_boozer(self, backgrounds=None, **therm):
+        cfield = build_boozmn_catapult_field()
+        v0 = np.sqrt(2 * self.Ekin / MASS)
+        rng = np.random.default_rng(0)
+        stz = np.column_stack(
+            [
+                np.full(self.n, 0.3),
+                rng.uniform(0, 2 * np.pi, self.n),
+                rng.uniform(0, 2 * np.pi, self.n),
+            ]
+        )
+        out = trace_particles_boozer_with_collisions_gpu(
+            cfield,
+            stz,
+            0.5 * v0 * np.ones(self.n),
+            backgrounds=cold_deuterium() if backgrounds is None else backgrounds,
+            tmax=self.tmax,
+            mass=MASS,
+            charge=CHARGE,
+            Ekin=self.Ekin,
+            tol=1e-8,
+            rng_seed=0,
+            **therm,
+        )
+        self.assertTrue(np.all(np.isfinite(out)), "non-finite GPU results")
+        return out
+
+    def _check_stopped(self, out, E_th, tmax, confined):
+        """
+        The contract for every marker in confined: a stopped one is at tmax,
+        below the threshold, with dt = -(the time it got there); one that was
+        not stopped is still above the threshold.
+        """
+        E = 0.5 * MASS * out[:, 5] ** 2
+        stopped = confined & (out[:, 6] < 0)
+        running = confined & (out[:, 6] >= 0)
+        np.testing.assert_allclose(
+            out[stopped, 0],
+            tmax,
+            rtol=1e-12,
+            err_msg="a thermalized marker is not reported at tmax",
+        )
+        t_therm = -out[stopped, 6]
+        self.assertTrue(
+            np.all((t_therm > 0) & (t_therm <= tmax * (1 + 1e-12))),
+            "a thermalization time is outside (0, tmax]",
+        )
+        if np.any(stopped):
+            ratio = E[stopped] / E_th
+            self.assertLess(ratio.max(), 1.0, "a stopped marker is above the threshold")
+            # the check runs after every collision sub-step, which changes the
+            # energy by a small fraction, so a stopped marker is just below
+            self.assertGreater(
+                ratio.min(),
+                0.5,
+                "a stopped marker overshot the threshold; it was not stopped "
+                "at its first crossing",
+            )
+        if np.any(running):
+            self.assertGreaterEqual(
+                (E[running] / E_th).min(),
+                1.0,
+                "a marker that was not stopped is below the threshold",
+            )
+        return stopped, t_therm
+
+    def test_a_stop_that_never_triggers_changes_nothing(self):
+        """
+        Switching the stop on must not perturb a marker that never crosses
+        the threshold: a 1e-30 J floor is never reached, so the result must be
+        bit-identical to the default, off.
+        """
+        off = self._trace_boozer()
+        inert = self._trace_boozer(min_energy=1e-30)
+        np.testing.assert_array_equal(off, inert)
+        self.assertTrue(np.all(off[:, 6] > 0), "a marker was stopped with the stop off")
+
+    def test_thermalized_markers_stop_below_the_threshold(self):
+        E_th = 2 * 1e3 * ELEMENTARY_CHARGE  # min_thermal = 2 at T_i = 1 keV
+        out = self._trace_boozer(min_thermal=2.0)
+        confined = np.ones(self.n, dtype=bool)
+        np.testing.assert_allclose(out[:, 0], self.tmax, rtol=1e-12)
+        stopped, t_therm = self._check_stopped(out, E_th, self.tmax, confined)
+        self.assertGreater(
+            np.mean(stopped),
+            0.9,
+            f"only {np.mean(stopped):.2f} of the ensemble thermalized in "
+            f"{self.tmax:g} s; the stop is not triggering",
+        )
+        # the stop must actually end the trace early, not just relabel it
+        self.assertLess(np.median(t_therm), 0.5 * self.tmax)
+
+    def test_a_higher_threshold_is_reached_first(self):
+        """
+        Both runs draw the same random numbers until the first one stops, so
+        a marker crosses the higher threshold first: it must be stopped
+        whenever it is stopped at the lower one, and no later.
+        """
+        E_lo = 2e3 * ELEMENTARY_CHARGE
+        E_hi = 5e3 * ELEMENTARY_CHARGE
+        lo = self._trace_boozer(min_energy=E_lo)
+        hi = self._trace_boozer(min_energy=E_hi)
+        stopped_lo, stopped_hi = lo[:, 6] < 0, hi[:, 6] < 0
+        self.assertTrue(
+            np.all(stopped_hi[stopped_lo]),
+            "a marker stopped at 2 keV was not stopped at 5 keV",
+        )
+        t_lo, t_hi = -lo[stopped_lo, 6], -hi[stopped_lo, 6]
+        self.assertTrue(
+            np.all(t_hi <= t_lo),
+            "a marker reached 5 keV after it reached 2 keV",
+        )
+        self.assertGreater(
+            np.mean(t_hi < t_lo),
+            0.9,
+            "the two thresholds stop markers at the same time",
+        )
+
+    def test_the_threshold_is_the_larger_of_the_two(self):
+        """
+        min_thermal is taken relative to the first positively charged
+        background, here the deuterium after the hotter electrons, and the
+        threshold is the larger of it and min_energy.
+        """
+        electrons = ThermalBackground(
+            n_profile=lambda s: 1e25,
+            T_profile=lambda s: 10e3,
+            mass=ELECTRON_MASS,
+            charge=-ELEMENTARY_CHARGE,
+        )
+        bgs = [electrons, cold_deuterium()]
+        keV = 1e3 * ELEMENTARY_CHARGE
+
+        def stopped_at(**therm):
+            out = self._trace_boozer(backgrounds=bgs, **therm)
+            return out[:, 6] < 0, out
+
+        # 2 * T_D = 2 keV; 2 * T_e would be 20 keV
+        relative, out_rel = stopped_at(min_thermal=2.0)
+        absolute, out_abs = stopped_at(min_energy=2 * keV)
+        np.testing.assert_array_equal(relative, absolute)
+        np.testing.assert_allclose(out_rel, out_abs, rtol=1e-12, atol=0)
+        _, out_e = stopped_at(min_energy=20 * keV)
+        self.assertFalse(
+            np.allclose(out_rel[:, 6], out_e[:, 6]),
+            "2 keV and 20 keV thresholds give the same stops; the comparison "
+            "above cannot tell which background min_thermal read",
+        )
+
+        both, out_both = stopped_at(min_energy=3 * keV, min_thermal=2.0)
+        floor, out_floor = stopped_at(min_energy=3 * keV)
+        np.testing.assert_array_equal(both, floor)
+        np.testing.assert_allclose(out_both, out_floor, rtol=1e-12, atol=0)
+
+    def test_malformed_stops_are_refused(self):
+        electrons = ThermalBackground(
+            n_profile=lambda s: 1e20,
+            T_profile=lambda s: 1e3,
+            mass=ELECTRON_MASS,
+            charge=-ELEMENTARY_CHARGE,
+        )
+        with self.assertRaises(ValueError):
+            self._trace_boozer(min_energy=-1.0)
+        with self.assertRaisesRegex(ValueError, "positively charged"):
+            self._trace_boozer(backgrounds=electrons, min_thermal=2.0)
+
+    @unittest.skipUnless(HAS_SIMSOPT, "simsopt not available")
+    def test_cartesian_thermalization_stop(self):
+        np.random.seed(0)
+        surf, sc_particle, bsh, rrange, phirange, zrange = build_cartesian_field()
+        cfield = CatapultCartesianField(
+            bsh, sc_particle, flux_label=distance_flux_label(sc_particle)
+        )
+        n = 128
+        xyz = rphiz_to_xyz(sample_rphiz_inside(n, rrange, zrange, sc_particle, lo=0.2))
+        v0 = np.sqrt(2 * self.Ekin / MASS)
+        tmax = 1e-6
+        out = trace_particles_cartesian_with_collisions_gpu(
+            cfield,
+            xyz,
+            0.5 * v0 * np.ones(n),
+            backgrounds=cold_deuterium(),
+            tmax=tmax,
+            mass=MASS,
+            charge=CHARGE,
+            Ekin=self.Ekin,
+            tol=1e-8,
+            rng_seed=0,
+            min_thermal=2.0,
+        )
+        self.assertTrue(np.all(np.isfinite(out)), "non-finite GPU results")
+        confined = np.isclose(out[:, 0], tmax, rtol=1e-12)
+        self.assertGreater(np.mean(confined), 0.9, "too many markers lost")
+        stopped, _ = self._check_stopped(out, 2e3 * ELEMENTARY_CHARGE, tmax, confined)
+        self.assertGreater(
+            np.mean(stopped),
+            0.9,
+            f"only {np.mean(stopped):.2f} of the Cartesian ensemble thermalized",
+        )
+        # a lost marker is reported where it left, never as thermalized
+        self.assertTrue(np.all(out[~confined, 6] >= 0))
 
 
 if __name__ == "__main__":

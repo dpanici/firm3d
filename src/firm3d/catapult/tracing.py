@@ -734,6 +734,22 @@ def _prepare_backgrounds(backgrounds, mass, charge, collisionless_entry_point):
     return cpp_backgrounds
 
 
+def _check_thermalization(min_energy, min_thermal, backgrounds):
+    """
+    Refuse a thermalization stop the kernel cannot apply: a negative or
+    non-finite threshold, or one relative to the ion temperature without an
+    ion background. backgrounds are the C++ views _prepare_backgrounds returns.
+    """
+    for name, value in (("min_energy", min_energy), ("min_thermal", min_thermal)):
+        if not np.isfinite(value) or value < 0:
+            raise ValueError(f"{name} must be finite and non-negative, got {value}")
+    if min_thermal > 0 and not any(b.charge > 0 for b in backgrounds):
+        raise ValueError(
+            "min_thermal is relative to the temperature of the first ion "
+            "background, but no background is positively charged"
+        )
+
+
 def _launch_boozer_collision(
     cfield,
     x_inits,
@@ -746,6 +762,8 @@ def _launch_boozer_collision(
     tol,
     backgrounds,
     rng_seed,
+    min_energy=0.0,
+    min_thermal=0.0,
 ):
     """
     One collisional CATAPULT launch in a CatapultBoozerField, from
@@ -788,6 +806,8 @@ def _launch_boozer_collision(
         backgrounds=backgrounds,
         vacuum=cfield.vacuum,
         rng_seed=int(rng_seed),
+        min_energy=float(min_energy),
+        min_thermal=float(min_thermal),
     )
     return np.asarray(out, dtype=np.float64).reshape(nparticles, 8)
 
@@ -804,6 +824,8 @@ def _launch_cartesian_collision(
     tol,
     backgrounds,
     rng_seed,
+    min_energy=0.0,
+    min_thermal=0.0,
 ):
     """
     One collisional CATAPULT launch in a CatapultCartesianField. Returns the
@@ -839,6 +861,8 @@ def _launch_cartesian_collision(
         nparticles=nparticles,
         backgrounds=backgrounds,
         rng_seed=int(rng_seed),
+        min_energy=float(min_energy),
+        min_thermal=float(min_thermal),
     )
     return np.asarray(out, dtype=np.float64).reshape(nparticles, 8)
 
@@ -855,6 +879,8 @@ def trace_particles_boozer_with_collisions_gpu(
     tol=1e-9,
     dt=None,
     rng_seed=0,
+    min_energy=0.0,
+    min_thermal=0.0,
 ):
     r"""
     Trace particles in Boozer coordinates on the GPU, including Monte Carlo
@@ -882,7 +908,17 @@ def trace_particles_boozer_with_collisions_gpu(
     * only the final state is returned, not the trajectory, so unlike
       :func:`trace_particles_boozer_gpu` there is no ``forget_exact_path``
       option and no ``(res_tys, res_hits)`` form;
-    * stopping criteria are not available.
+    * stopping criteria are not available, apart from the thermalization stop
+      below.
+
+    Thermalization stop (off by default), as ASCOT5's ``ENDCOND_MIN_ENERGY``
+    and ``ENDCOND_MIN_THERMAL``: a particle is stopped once its kinetic energy
+    drops below ``max(min_energy, min_thermal * T_i)``, with ``T_i`` the local
+    temperature of the first positively charged background. It is counted as
+    confined, so it is returned with ``t = tmax``, and its ``dt`` column holds
+    the time at which it thermalized, negated. Without the stop, a thermalized
+    particle in a cold, dense edge keeps being sub-cycled at ever faster
+    collision rates for the rest of ``tmax``, which can stall the whole trace.
 
     Results are not comparable element-by-element with the CPU tracer even at
     a fixed seed: the two draw from different generators (Philox against
@@ -905,18 +941,24 @@ def trace_particles_boozer_with_collisions_gpu(
         dt: Initial step size; ``None`` lets the tracer choose.
         rng_seed: Base seed. Each particle uses a Philox stream keyed on its
             global index, so results do not depend on the block layout.
+        min_energy: Thermalization energy floor in Joule (ASCOT5 uses
+            200 eV); 0, the default, disables it.
+        min_thermal: Thermalization threshold as a multiple of the local ion
+            temperature (ASCOT5 uses 2); 0, the default, disables it.
 
     Returns:
         ``(nparticles, 7)`` array of final states,
-        ``[t, s, theta, zeta, v_par, v, dt]``.
+        ``[t, s, theta, zeta, v_par, v, dt]``. A thermalized particle has
+        ``t = tmax`` and ``dt`` equal to minus the time it thermalized.
 
     Raises:
         ValueError: If ``field`` is not in double precision; if
             ``backgrounds`` is empty or holds more than
             ``firm3dpp.COLL_MAX_SPECIES`` species; if ``parallel_speeds``
             does not match ``stz_inits`` in length or exceeds ``vtotal`` in
-            magnitude; or if the profiles give an unphysical Coulomb
-            logarithm.
+            magnitude; if the profiles give an unphysical Coulomb
+            logarithm; or if ``min_energy`` or ``min_thermal`` is negative,
+            or ``min_thermal`` is set without a positively charged background.
     """
     if not isinstance(field, CatapultBoozerField):
         raise TypeError(
@@ -932,6 +974,7 @@ def trace_particles_boozer_with_collisions_gpu(
     cpp_backgrounds = _prepare_backgrounds(
         backgrounds, mass, charge, "trace_particles_boozer_gpu"
     )
+    _check_thermalization(min_energy, min_thermal, cpp_backgrounds)
     out = _launch_boozer_collision(
         field,
         _to_pseudo_cartesian(stz_inits, np.float64),
@@ -944,6 +987,8 @@ def trace_particles_boozer_with_collisions_gpu(
         tol,
         cpp_backgrounds,
         rng_seed,
+        min_energy,
+        min_thermal,
     )
     return _collision_columns(_to_boozer(out))
 
@@ -960,6 +1005,8 @@ def trace_particles_cartesian_with_collisions_gpu(
     tol=1e-9,
     dt=None,
     rng_seed=0,
+    min_energy=0.0,
+    min_thermal=0.0,
 ):
     """
     Trace particles in Cartesian coordinates on the GPU, including Monte
@@ -974,7 +1021,8 @@ def trace_particles_cartesian_with_collisions_gpu(
 
     The output has seven columns: ``[t, x, y, z, v_par, v, dt]``; see
     :func:`trace_particles_boozer_with_collisions_gpu` for why the total
-    speed ``v`` is reported and for the other differences from CPU tracing.
+    speed ``v`` is reported, for the other differences from CPU tracing, and
+    for the thermalization stop.
 
     Args:
         field: A :class:`~firm3d.catapult.field.CatapultCartesianField` built
@@ -992,6 +1040,8 @@ def trace_particles_cartesian_with_collisions_gpu(
         dt: Initial step size; ``None`` lets the tracer choose.
         rng_seed: Base seed. Each particle uses a Philox stream keyed on its
             global index, so results do not depend on the block layout.
+        min_energy, min_thermal: The thermalization stop; see
+            :func:`trace_particles_boozer_with_collisions_gpu`. Off by default.
 
     Returns:
         ``(nparticles, 7)`` array of final states,
@@ -1002,8 +1052,8 @@ def trace_particles_cartesian_with_collisions_gpu(
             precision; if ``backgrounds`` is empty or holds more than
             ``firm3dpp.COLL_MAX_SPECIES`` species; if ``parallel_speeds``
             does not match ``xyz_inits`` in length or exceeds ``vtotal`` in
-            magnitude; or if the profiles give an unphysical Coulomb
-            logarithm.
+            magnitude; if the profiles give an unphysical Coulomb
+            logarithm; or if the thermalization stop is malformed.
     """
     if not isinstance(field, CatapultCartesianField):
         raise TypeError(
@@ -1025,6 +1075,7 @@ def trace_particles_cartesian_with_collisions_gpu(
     cpp_backgrounds = _prepare_backgrounds(
         backgrounds, mass, charge, "trace_particles_cartesian_gpu"
     )
+    _check_thermalization(min_energy, min_thermal, cpp_backgrounds)
     out = _launch_cartesian_collision(
         field,
         xyz_inits,
@@ -1037,5 +1088,7 @@ def trace_particles_cartesian_with_collisions_gpu(
         tol,
         cpp_backgrounds,
         rng_seed,
+        min_energy,
+        min_thermal,
     )
     return _collision_columns(out)
