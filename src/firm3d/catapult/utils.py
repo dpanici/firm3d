@@ -1,6 +1,8 @@
 __all__ = []
 
 
+import sys
+
 import numpy as np
 
 __all__ = ["boozer_interpolant", "cartesian_interpolant"]
@@ -201,14 +203,115 @@ def boozer_saw_interpolant(field, nfp, ns, ntheta, nzeta, dtype=np.float64):
     return srange, trange, zrange, cell_quad_pts.astype(dtype), np.max(J)
 
 
-def cartesian_interpolant(field, surface_classifier, flux_label=None, dtype=np.float64):
+def _is_desc_field(field):
+    """
+    Whether field is a DESC magnetic field. DESC is not imported to find out:
+    a DESC field cannot exist unless DESC has been imported already.
+    """
+    desc_fields = sys.modules.get("desc.magnetic_fields")
+    return desc_fields is not None and isinstance(field, desc_fields._MagneticField)
+
+
+def _desc_grid(rrange, phirange, zrange):
+    """
+    Check the grid a DESC field is tabulated on; return it as three
+    (start, end, n_cells) tuples.
+    """
+    given = {"rrange": rrange, "phirange": phirange, "zrange": zrange}
+    missing = [name for name, value in given.items() if value is None]
+    if missing:
+        raise ValueError(
+            "a DESC field has no grid of its own to be tabulated on; pass "
+            f"{', '.join(missing)} as (start, end, n_cells), to "
+            "CatapultCartesianField"
+        )
+    grid = []
+    for name, value in given.items():
+        if len(value) != 3:
+            raise ValueError(f"{name} must be (start, end, n_cells), got {value}")
+        start, end, n_cells = value
+        if not end > start or int(n_cells) != n_cells or n_cells < 1:
+            raise ValueError(
+                f"{name} must be (start, end, n_cells) with end > start and a "
+                f"positive integer n_cells, got {value}"
+            )
+        grid.append((float(start), float(end), int(n_cells)))
+    phi_start, phi_end, _ = grid[1]
+    n_periods = 2 * np.pi / phi_end
+    if phi_start != 0 or abs(n_periods - round(n_periods)) > 1e-9:
+        raise ValueError(
+            "phirange must cover one field period, (0, 2 pi / nfp, n_cells): the "
+            f"tracer folds every toroidal angle into it, got {phirange}"
+        )
+    return grid
+
+
+def _desc_B_and_jacobian(field, rphiz, source_grid=None, chunk_size=None):
+    r"""
+    B of a DESC field at the cylindrical points rphiz, in physical components
+    :math:`(B_R, B_\phi, B_Z)`, and its Jacobian ``J[:, i, j]``, the derivative
+    of component i with respect to coordinate j of :math:`(R, \phi, Z)`. Both
+    come from JAX forward-mode differentiation of the field's own
+    ``compute_magnetic_field``, one point at a time, in chunks of chunk_size
+    points (default 1000).
+    """
+    import jax
+    import jax.numpy as jnp
+    from desc.batching import vmap_chunked
+
+    if chunk_size is None:
+        chunk_size = 1000
+
+    def B_at(point):
+        B = field.compute_magnetic_field(
+            point[None, :], basis="rpz", source_grid=source_grid
+        )[0]
+        return B, B
+
+    jac, B = vmap_chunked(jax.jacfwd(B_at, has_aux=True), chunk_size=chunk_size)(
+        jnp.asarray(rphiz)
+    )
+    return np.array(B), np.array(jac)
+
+
+def _GradAbsB_from_jacobian(B, jac, R):
+    r"""
+    :math:`\nabla |B|` in physical cylindrical components,
+    :math:`(\partial_R |B|, R^{-1} \partial_\phi |B|, \partial_Z |B|)`, as
+    simsopt's ``GradAbsB_cyl`` returns it, from B and its Jacobian.
+    """
+    GradAbsB = np.einsum("ni,nij->nj", B, jac) / np.linalg.norm(B, axis=1)[:, None]
+    # the Jacobian differentiates with respect to phi itself
+    GradAbsB[:, 1] /= R
+    return GradAbsB
+
+
+def _desc_B_and_GradAbsB(field, rphiz, source_grid=None, chunk_size=None):
+    """B and grad|B| of a DESC field, as simsopt's B_cyl and GradAbsB_cyl."""
+    B, jac = _desc_B_and_jacobian(field, rphiz, source_grid, chunk_size)
+    return B, _GradAbsB_from_jacobian(B, jac, rphiz[:, 0])
+
+
+def cartesian_interpolant(
+    field,
+    surface_classifier,
+    flux_label=None,
+    dtype=np.float64,
+    rrange=None,
+    phirange=None,
+    zrange=None,
+    source_grid=None,
+    chunk_size=None,
+):
     r"""
     Set up a Cartesian (cylindrical) interpolant for GPU tracing.
 
     Args:
-        field: InterpolatedField object (simsopt) defined in cylindrical
-            coordinates with ``r_range``, ``phi_range``, and ``z_range``
-            attributes.
+        field: The magnetic field, either a simsopt InterpolatedField in
+            cylindrical coordinates, which is tabulated on its own grid (its
+            ``r_range``, ``phi_range`` and ``z_range``), or a DESC
+            ``_MagneticField``, which is tabulated on the grid given by
+            rrange, phirange and zrange.
         surface_classifier: SurfaceClassifier object used to evaluate the
             signed distance to the plasma boundary at each grid point.
         flux_label: Optional callable mapping an ``(N, 3)`` array of
@@ -218,6 +321,17 @@ def cartesian_interpolant(field, surface_classifier, flux_label=None, dtype=np.f
             interpolant column.  The callable must return finite values on
             the whole grid box, including outside the last closed flux
             surface.
+        dtype: The dtype of the returned table.
+        rrange, phirange, zrange: For a DESC field, and only for one, the grid
+            to tabulate it on, each ``(start, end, n_cells)`` as simsopt's
+            InterpolatedField takes them. phirange must be
+            ``(0, 2 pi / nfp, n_cells)``.
+        source_grid: For a DESC field, and only for one, the source grid
+            passed to its ``compute_magnetic_field``, e.g. the quadrature of
+            a coil set; None uses DESC's default.
+        chunk_size: For a DESC field, and only for one, how many grid points
+            are differentiated at once, which bounds the memory the evaluation
+            of B and of its derivatives takes; None means 1000.
 
     Returns:
         r_range : (r_start, r_end, number of grid points in r)
@@ -228,11 +342,31 @@ def cartesian_interpolant(field, surface_classifier, flux_label=None, dtype=np.f
             field, gradient of |B|, the signed distance function, and, when
             ``flux_label`` is given, the flux label values at the spline
             quadrature nodes for each cell.
-    """
 
-    r_range = (field.r_range[0], field.r_range[1], 3 * field.r_range[2] + 1)
-    phi_range = (field.phi_range[0], field.phi_range[1], 3 * field.phi_range[2] + 1)
-    z_range = (field.z_range[0], field.z_range[1], 3 * field.z_range[2] + 1)
+    Raises:
+        ValueError: If a DESC field is given without rrange, phirange and
+            zrange, or with a malformed one; or if any of the DESC-only
+            arguments is given with a simsopt field.
+    """
+    is_desc = _is_desc_field(field)
+    if is_desc:
+        grid = _desc_grid(rrange, phirange, zrange)
+    else:
+        desc_only = {
+            "rrange": rrange,
+            "phirange": phirange,
+            "zrange": zrange,
+            "source_grid": source_grid,
+            "chunk_size": chunk_size,
+        }
+        given = [name for name, value in desc_only.items() if value is not None]
+        if given:
+            raise ValueError(
+                f"{', '.join(given)} only apply to a DESC field; a simsopt "
+                "InterpolatedField is tabulated on its own grid"
+            )
+        grid = (field.r_range, field.phi_range, field.z_range)
+    r_range, phi_range, z_range = ((a, b, 3 * n + 1) for a, b, n in grid)
 
     r_grid = np.linspace(r_range[0], r_range[1], r_range[2])
     phi_grid = np.linspace(phi_range[0], phi_range[1], phi_range[2])
@@ -248,11 +382,13 @@ def cartesian_interpolant(field, surface_classifier, flux_label=None, dtype=np.f
                     z_grid[k],
                 ]
 
-    field.set_points_cyl(quad_pts)
-
     # Quantities to interpolate
-    B = field.B_cyl()
-    GradAbsB = field.GradAbsB_cyl()
+    if is_desc:
+        B, GradAbsB = _desc_B_and_GradAbsB(field, quad_pts, source_grid, chunk_size)
+    else:
+        field.set_points_cyl(quad_pts)
+        B = field.B_cyl()
+        GradAbsB = field.GradAbsB_cyl()
 
     signed_dist_vals = surface_classifier.evaluate_rphiz(quad_pts)
 
@@ -274,14 +410,6 @@ def cartesian_interpolant(field, surface_classifier, flux_label=None, dtype=np.f
         quad_info = np.hstack((B, GradAbsB, signed_dist_vals, s_vals[:, None]))
 
     # reorder for device memory accesses
-    # print("reordering interpolant data form device accesses")
-    cell_quad_pts = np.empty(
-        (
-            field.r_range[2] * field.z_range[2] * field.phi_range[2] * 64,
-            quad_info.shape[1],
-        )
-    )
-
     r_ncells = int((r_range[2] - 1) / 3)
     phi_ncells = int((phi_range[2] - 1) / 3)
     z_ncells = int((z_range[2] - 1) / 3)
