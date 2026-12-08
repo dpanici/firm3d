@@ -113,6 +113,7 @@ def _launch_boozer(
         )
     else:
         kwargs["vacuum"] = cfield.vacuum
+        kwargs["stellsym"] = cfield.stellsym
         trace = firm3dpp.boozer_gpu_tracing
     return np.asarray(trace(**kwargs), dtype=dtype).reshape(nparticles, 7)
 
@@ -167,6 +168,7 @@ def _launch_cartesian(
         dt_in=dt,
         mu_in=mu,
         nparticles=nparticles,
+        stellsym=cfield.stellsym,
     )
     return np.asarray(out, dtype=dtype).reshape(nparticles, 7)
 
@@ -788,6 +790,7 @@ def _launch_boozer_collision(
         backgrounds=backgrounds,
         vacuum=cfield.vacuum,
         rng_seed=int(rng_seed),
+        stellsym=cfield.stellsym,
     )
     return np.asarray(out, dtype=np.float64).reshape(nparticles, 8)
 
@@ -839,6 +842,7 @@ def _launch_cartesian_collision(
         nparticles=nparticles,
         backgrounds=backgrounds,
         rng_seed=int(rng_seed),
+        stellsym=cfield.stellsym,
     )
     return np.asarray(out, dtype=np.float64).reshape(nparticles, 8)
 
