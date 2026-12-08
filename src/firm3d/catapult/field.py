@@ -215,8 +215,12 @@ class CatapultCartesianField:
     :func:`save_trajectories_cartesian_gpu`, with ``surface_classifier=None``.
 
     Args:
-        field: A simsopt :class:`InterpolatedField` in cylindrical coordinates,
-            with ``r_range``, ``phi_range`` and ``z_range`` attributes.
+        field: The magnetic field: a simsopt :class:`InterpolatedField` in
+            cylindrical coordinates, tabulated on its own grid (its
+            ``r_range``, ``phi_range`` and ``z_range``), or a DESC
+            ``_MagneticField`` such as a coil set, tabulated on the grid given
+            by ``rrange``, ``phirange`` and ``zrange``, with
+            :math:`\nabla |B|` from JAX automatic differentiation.
         surface_classifier: A simsopt :class:`SurfaceClassifier`. Its signed
             distance to the plasma boundary is tabulated alongside the field
             and is what the kernel tests to decide that a particle is lost.
@@ -241,11 +245,22 @@ class CatapultCartesianField:
             where it is needed; a grid that covers :math:`z < 0` is then read
             directly, which a field without stellarator symmetry needs.
             False with a grid that starts at :math:`z \geq 0` raises.
+        rrange, phirange, zrange: For a DESC field, and only for one, the
+            grid to tabulate it on, each ``(start, end, n_cells)`` as simsopt's
+            InterpolatedField takes them; phirange must be
+            ``(0, 2 pi / nfp, n_cells)``. A zrange starting at 0 tabulates
+            only :math:`z \geq 0` and relies on stellarator symmetry.
+        source_grid: For a DESC field, the source grid its
+            ``compute_magnetic_field`` takes, e.g. the quadrature of a coil
+            set; None uses DESC's default.
+        chunk_size: For a DESC field, how many grid points are differentiated
+            at once, which bounds the memory B and its derivatives take; None
+            means 1000.
 
     Attributes:
         dtype: The numpy dtype matching ``precision``.
-        rrange, phirange, zrange: ``(start, end, npoints)`` of the grid in
-            each coordinate.
+        rrange, phirange, zrange: ``(start, end, npoints)`` of the table in
+            each coordinate, with ``npoints = 3 * n_cells + 1``.
         quad_info: The tabulated field and distance function, in ``dtype``.
         has_flux_label: Whether the flux label column is present.
         stellsym: Whether the kernel uses stellarator symmetry.
@@ -258,6 +273,11 @@ class CatapultCartesianField:
         precision="double",
         flux_label=None,
         stellsym=None,
+        rrange=None,
+        phirange=None,
+        zrange=None,
+        source_grid=None,
+        chunk_size=None,
     ):
         self.dtype = _dtype_from_precision(precision)
         if flux_label is not None and self.dtype != np.float64:
@@ -269,7 +289,15 @@ class CatapultCartesianField:
         self.surface_classifier = surface_classifier
         self.has_flux_label = flux_label is not None
         self.rrange, self.phirange, self.zrange, self.quad_info = cartesian_interpolant(
-            field, surface_classifier, flux_label=flux_label, dtype=self.dtype
+            field,
+            surface_classifier,
+            flux_label=flux_label,
+            dtype=self.dtype,
+            rrange=rrange,
+            phirange=phirange,
+            zrange=zrange,
+            source_grid=source_grid,
+            chunk_size=chunk_size,
         )
         half_domain = self.zrange[0] >= 0
         if stellsym is None:

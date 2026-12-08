@@ -1,4 +1,5 @@
 # import time
+import copy
 import unittest
 import numpy as np
 import firm3dpp
@@ -23,6 +24,7 @@ except Exception:
     HAS_SIMSOPT = False
     InterpolatedField = type(None)
 from firm3d.catapult.utils import (
+    _desc_B_and_GradAbsB,
     boozer_interpolant,
     boozer_saw_interpolant,
     cartesian_interpolant,
@@ -61,7 +63,14 @@ from firm3d.catapult.tracing import (
 )
 from firm3d.trajectory_helpers import compute_loss_fraction
 
-from .cylindrical_test_fields import rphiz_to_xyz, sample_inside, torus_field
+from .cylindrical_test_fields import (
+    HAS_DESC,
+    desc_analytic_field,
+    desc_ripple_coils,
+    rphiz_to_xyz,
+    sample_inside,
+    torus_field,
+)
 
 HAS_CUDA = hasattr(firm3dpp, "test_gpu_interpolation")
 n_test_pts = 10000
@@ -1620,6 +1629,152 @@ class TestGPUStellsym(unittest.TestCase):
                 time_rtol=1e-6,
                 min_fraction=0.9,
             )
+
+
+@unittest.skipUnless(HAS_CUDA and HAS_DESC, "CUDA or DESC not available")
+class TestGPUDESCCartesianField(unittest.TestCase):
+    """A Cartesian field tabulated from a DESC field, read by the GPU kernel."""
+
+    @classmethod
+    def setUpClass(cls):
+        # eight circular coils: a rippled toroidal field of about 6 T, by
+        # Biot-Savart, tabulated over one ripple period and the whole z
+        # range, on a grid and on one twice as fine
+        cls.coils = desc_ripple_coils()
+        _, cls.surface = torus_field()
+        cls.tables = {
+            n: CatapultCartesianField(
+                cls.coils,
+                cls.surface,
+                rrange=(3.5, 6.5, n),
+                phirange=(0, 2 * np.pi / 8, n // 2),
+                zrange=(-1.5, 1.5, n),
+            )
+            for n in (12, 24)
+        }
+
+    @staticmethod
+    def _interpolate(cfield, rphiz):
+        """B and grad|B| as the GPU interpolates them at the points rphiz."""
+        out = firm3dpp.test_gpu_interpolation(
+            cfield.quad_info,
+            cfield.rrange,
+            cfield.phirange,
+            cfield.zrange,
+            np.array(rphiz, order="C"),  # converted to x, y, z in place
+            "cartesian_vacuum",
+            rphiz.shape[0],
+            stellsym=cfield.stellsym,
+        )
+        return out.reshape(rphiz.shape[0], -1)[:, :6]
+
+    def test_interpolation_matches_desc(self):
+        # at points all around the torus, so the fold of phi into the one
+        # tabulated period is exercised too. The table converges to DESC's
+        # values at fourth order in the cell size; an inconsistent column
+        # would not converge at all.
+        rphiz = sample_inside(2000, fill=0.6, seed=4)
+        B, GradAbsB = _desc_B_and_GradAbsB(self.coils, rphiz)
+        err = {}
+        for n, cfield in self.tables.items():
+            out = self._interpolate(cfield, rphiz)
+            err[n] = (
+                np.max(np.abs(out[:, :3] - B)) / np.max(np.abs(B)),
+                np.max(np.abs(out[:, 3:] - GradAbsB)) / np.max(np.abs(GradAbsB)),
+            )
+        # measured: B 1.8e-3 and 1.4e-4, grad|B| 1.4e-2 and 1.1e-3
+        for i, (name, limit) in enumerate((("B", 5e-4), ("grad|B|", 5e-3))):
+            coarse, fine = err[12][i], err[24][i]
+            self.assertLess(fine, limit, f"{name} error {fine:.2e}")
+            self.assertGreater(
+                coarse / fine,
+                8,
+                f"{name} error {coarse:.2e} -> {fine:.2e} when the cells halve; "
+                f"the table does not converge to the field",
+            )
+
+    def test_trace_matches_the_analytic_field(self):
+        # the analytic field and the same field built from DESC components
+        # give the same tables, so the same orbits
+        analytic, surface = torus_field(Bx=0.2, n_cells=8)
+        cfields = [
+            CatapultCartesianField(analytic, surface),
+            CatapultCartesianField(
+                desc_analytic_field(analytic),
+                surface,
+                rrange=analytic.r_range,
+                phirange=analytic.phi_range,
+                zrange=analytic.z_range,
+            ),
+        ]
+        vtotal = np.sqrt(2 * ENERGY / MASS)
+        rng = np.random.default_rng(1)
+        xyz = rphiz_to_xyz(sample_inside(128))
+        vpar = rng.uniform(-vtotal, vtotal, xyz.shape[0])
+        analytic_out, desc_out = (
+            final_states(
+                trace_particles_cartesian_gpu(
+                    cfield,
+                    xyz,
+                    vpar,
+                    tmax=2e-7,
+                    mass=MASS,
+                    charge=CHARGE,
+                    Ekin=ENERGY,
+                    tol=1e-9,
+                    forget_exact_path=True,
+                )[0],
+                boozer=False,
+            )
+            for cfield in cfields
+        )
+        np.testing.assert_allclose(desc_out, analytic_out, rtol=1e-6, atol=1e-8)
+
+    def test_energy_is_conserved_in_a_coil_field(self):
+        # the guiding center conserves v_par^2 / 2 + mu |B| only if the
+        # tabulated grad|B| is the gradient of the tabulated |B|. A control
+        # table whose toroidal component of grad|B| is five times too large,
+        # as it is without the 1/R on DESC's d/dphi, must do far worse.
+        cfield = self.tables[24]
+        control = copy.copy(cfield)
+        control.quad_info = cfield.quad_info.copy()
+        control.quad_info[:, 4, :] *= 5
+        vtotal = np.sqrt(2 * ENERGY / MASS)
+        rng = np.random.default_rng(2)
+        rphiz = sample_inside(128, fill=0.5, seed=2)
+        vpar = rng.uniform(-vtotal, vtotal, rphiz.shape[0])
+
+        def AbsB(points):
+            return np.linalg.norm(self._interpolate(cfield, points)[:, :3], axis=1)
+
+        mu = (vtotal**2 - vpar**2) / (2 * AbsB(rphiz))
+        err = {}
+        for name, table in (("table", cfield), ("control", control)):
+            res_tys, _ = trace_particles_cartesian_gpu(
+                table,
+                rphiz_to_xyz(rphiz),
+                vpar,
+                tmax=1e-6,
+                mass=MASS,
+                charge=CHARGE,
+                Ekin=ENERGY,
+                tol=1e-9,
+                forget_exact_path=True,
+            )
+            final = final_states(res_tys, boozer=False)
+            self.assertGreater(np.median(final[:, 0]), 0.5e-6, "orbits too short")
+            final_rphiz = np.column_stack(
+                (
+                    np.hypot(final[:, 1], final[:, 2]),
+                    np.arctan2(final[:, 2], final[:, 1]),
+                    final[:, 3],
+                )
+            )
+            energy = 0.5 * final[:, 4] ** 2 + mu * AbsB(final_rphiz)
+            err[name] = np.max(np.abs(energy / (0.5 * vtotal**2) - 1))
+        # measured: 4.5e-5, and 2.2 for the control
+        self.assertLess(err["table"], 2e-4, f"relative energy error {err['table']:.2e}")
+        self.assertGreater(err["control"], 100 * err["table"])
 
 
 if __name__ == "__main__":
