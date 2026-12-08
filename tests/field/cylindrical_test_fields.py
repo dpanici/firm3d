@@ -2,10 +2,14 @@
 Analytic magnetic fields in cylindrical coordinates and a torus-shaped loss
 surface, with the interface cartesian_interpolant reads from a simsopt
 InterpolatedField and SurfaceClassifier, so that Cartesian GPU tracing can be
-tested without simsopt.
+tested without simsopt; and DESC fields to test the DESC path against.
 """
 
+import importlib.util
+
 import numpy as np
+
+HAS_DESC = importlib.util.find_spec("desc") is not None
 
 
 class AnalyticCylindricalField:
@@ -108,3 +112,40 @@ def rphiz_to_xyz(rphiz):
             rphiz[:, 2],
         )
     )
+
+
+def desc_analytic_field(field):
+    """
+    The AnalyticCylindricalField field as a DESC field: a 1/R toroidal field
+    and a uniform vertical one, plus the uniform horizontal field B_x as the
+    gradient of the scalar potential B_x R cos(phi).
+    """
+    import jax.numpy as jnp
+    from desc.magnetic_fields import (
+        ScalarPotentialField,
+        ToroidalMagneticField,
+        VerticalMagneticField,
+    )
+
+    def potential(R, phi, Z, Bx):
+        return Bx * R * jnp.cos(phi)
+
+    return (
+        ToroidalMagneticField(field.B0, field.R0)
+        + VerticalMagneticField(field.Bz)
+        + ScalarPotentialField(potential, {"Bx": field.Bx})
+    )
+
+
+def desc_ripple_coils(n_coils=8, R0=5.0, radius=1.6, current=2e7):
+    """
+    n_coils circular DESC coils of the given radius around the torus of
+    torus_field, about 6 T on its axis, whose field has a toroidal ripple of
+    period 2 pi / n_coils: a three-dimensional field computed by Biot-Savart.
+    """
+    from desc.coils import CoilSet, FourierPlanarCoil
+
+    coil = FourierPlanarCoil(
+        current=current, center=[R0, 0, 0], normal=[0, 1, 0], r_n=radius
+    )
+    return CoilSet.linspaced_angular(coil, n=n_coils)

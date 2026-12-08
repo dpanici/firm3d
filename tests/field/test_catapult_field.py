@@ -13,7 +13,12 @@ from firm3d.catapult.tracing import (
     trace_particles_boozer_gpu,
     trace_particles_boozer_perturbed_gpu,
 )
-from firm3d.catapult.utils import boozer_interpolant, boozer_saw_interpolant
+from firm3d.catapult.utils import (
+    _desc_B_and_GradAbsB,
+    boozer_interpolant,
+    boozer_saw_interpolant,
+    cartesian_interpolant,
+)
 from firm3d.field.boozermagneticfield import (
     BoozerRadialInterpolant,
     ShearAlfvenWavesSuperposition,
@@ -21,7 +26,13 @@ from firm3d.field.boozermagneticfield import (
 from firm3d.field.tracing import trace_particles_boozer
 from firm3d.saw.ae3d import AE3DEigenvector
 
-from .cylindrical_test_fields import torus_field
+from .cylindrical_test_fields import (
+    HAS_DESC,
+    desc_analytic_field,
+    desc_ripple_coils,
+    sample_inside,
+    torus_field,
+)
 
 TEST_DIR = (Path(__file__).parent / ".." / "test_files").resolve()
 EXAMPLES_DIR = (Path(__file__).parent / ".." / ".." / "examples").resolve()
@@ -262,6 +273,141 @@ class TestCatapultCartesianField(unittest.TestCase):
         full, surface = torus_field(Bx=0.1, n_cells=4)
         self.assertFalse(CatapultCartesianField(full, surface).stellsym)
         self.assertTrue(CatapultCartesianField(full, surface, stellsym=True).stellsym)
+
+    def test_desc_only_arguments_are_refused_for_other_fields(self):
+        # a simsopt-style field is tabulated on its own grid; a second grid,
+        # or DESC's evaluation options, would be silently ignored
+        field, surface = torus_field(n_cells=4)
+        for kw in (
+            {"rrange": (4.0, 6.0, 4)},
+            {"source_grid": object()},
+            {"chunk_size": 10},
+        ):
+            label = {k: str(v) for k, v in kw.items()}
+            refused = self.assertRaisesRegex(ValueError, "only apply to a DESC")
+            with self.subTest(**label), refused:
+                CatapultCartesianField(field, surface, **kw)
+
+
+@unittest.skipUnless(HAS_DESC, "DESC not available")
+class TestCartesianInterpolantDESC(unittest.TestCase):
+    """
+    A DESC field is tabulated from its own compute_magnetic_field, with the
+    gradient of |B| from JAX, on a grid the caller gives.
+    """
+
+    def test_table_matches_the_analytic_field(self):
+        # the analytic field and the same field built from DESC components,
+        # on the same grid: the tables must agree to round-off. B_x makes |B|
+        # depend on phi, so the phi component of grad|B| is exercised, and
+        # with it the 1/R that jax.grad's d/dphi needs to be physical.
+        analytic, surface = torus_field(Bx=0.2, n_cells=4)
+        grid = {
+            "rrange": analytic.r_range,
+            "phirange": analytic.phi_range,
+            "zrange": analytic.z_range,
+        }
+        expected = cartesian_interpolant(analytic, surface)
+        table = cartesian_interpolant(desc_analytic_field(analytic), surface, **grid)
+        for got, want in zip(table[:3], expected[:3]):
+            self.assertEqual(tuple(got), tuple(want))
+        B_scale = np.max(np.abs(expected[3][:, 0:3]))
+        np.testing.assert_allclose(
+            table[3], expected[3], rtol=1e-12, atol=1e-12 * B_scale
+        )
+
+        # the check above can only catch a missing 1/R if the phi component
+        # is not negligible next to the error that would leave
+        rphiz = sample_inside(200)
+        analytic.set_points_cyl(rphiz)
+        dphi = analytic.GradAbsB_cyl()[:, 1]
+        self.assertGreater(np.max(np.abs(dphi)), 1e-2)
+
+    def test_gradient_matches_finite_differences(self):
+        # the gradient of the field of a set of coils, by Biot-Savart, against
+        # central differences of DESC's |B|, in physical components
+        coils = desc_ripple_coils()
+        rphiz = sample_inside(64, fill=0.9, seed=3)
+        B, GradAbsB = _desc_B_and_GradAbsB(coils, rphiz, chunk_size=16)
+        np.testing.assert_allclose(
+            B, coils.compute_magnetic_field(rphiz, basis="rpz"), rtol=1e-12
+        )
+
+        def AbsB(points):
+            B = coils.compute_magnetic_field(points, basis="rpz")
+            return np.linalg.norm(B, axis=1)
+
+        h = 1e-5  # m
+        R = rphiz[:, 0]
+        fd = np.empty_like(GradAbsB)
+        for i, step in enumerate((h, h / R, h)):
+            dx = np.zeros_like(rphiz)
+            dx[:, i] = step
+            fd[:, i] = (AbsB(rphiz + dx) - AbsB(rphiz - dx)) / (2 * h)
+        scale = np.max(np.abs(GradAbsB))
+        np.testing.assert_allclose(GradAbsB, fd, rtol=0, atol=1e-6 * scale)
+        # the ripple makes the phi component substantial
+        self.assertGreater(np.max(np.abs(GradAbsB[:, 1])), 1e-2 * scale)
+
+    def test_catapult_field(self):
+        coils = desc_ripple_coils()
+        _, surface = torus_field()
+        grid = {"rrange": (3.5, 6.5, 2), "phirange": (0, 2 * np.pi / 8, 2)}
+        full = CatapultCartesianField(coils, surface, zrange=(-1.5, 1.5, 2), **grid)
+        self.assertFalse(full.stellsym)
+        self.assertEqual(tuple(full.rrange), (3.5, 6.5, 7))
+        self.assertEqual(full.quad_info.shape, (2 * 2 * 2, 7, 64))
+        half = CatapultCartesianField(coils, surface, zrange=(0, 1.5, 2), **grid)
+        self.assertTrue(half.stellsym)
+
+    def test_source_grid_is_passed_on(self):
+        # the first cell of the table holds B at r, phi and z grid points 0 to
+        # 3, row 16 i + 4 j + k, as DESC evaluates it on the source grid given
+        coils = desc_ripple_coils()
+        _, surface = torus_field()
+        ranges = ((3.5, 6.5, 2), (0, 2 * np.pi / 8, 2), (-1.5, 1.5, 2))
+        r, phi, z = (np.linspace(a, b, 3 * n + 1)[:4] for a, b, n in ranges)
+        nodes = np.array([(a, b, c) for a in r for b in phi for c in z])
+        grid = dict(zip(("rrange", "phirange", "zrange"), ranges))
+        B = {}
+        for source_grid in (None, 256):
+            table = CatapultCartesianField(
+                coils, surface, source_grid=source_grid, **grid
+            )
+            B[source_grid] = coils.compute_magnetic_field(
+                nodes, basis="rpz", source_grid=source_grid
+            )
+            np.testing.assert_allclose(
+                table.quad_info[0, :3, :].T, B[source_grid], rtol=1e-10, atol=1e-10
+            )
+        # the two source grids give different fields, so the check above
+        # tells them apart
+        self.assertGreater(np.max(np.abs(B[None] - B[256])), 1e-6)
+
+    def test_grid_is_checked(self):
+        coils = desc_ripple_coils()
+        _, surface = torus_field()
+        good = {
+            "rrange": (3.5, 6.5, 2),
+            "phirange": (0, 2 * np.pi / 8, 2),
+            "zrange": (-1.5, 1.5, 2),
+        }
+        with self.assertRaisesRegex(ValueError, "rrange, phirange, zrange"):
+            CatapultCartesianField(coils, surface)
+        with self.assertRaisesRegex(ValueError, "pass zrange"):
+            CatapultCartesianField(coils, surface, **dict(good, zrange=None))
+        for name, bad in (
+            ("rrange", (6.5, 3.5, 2)),
+            ("rrange", (3.5, 6.5, 0)),
+            ("rrange", (3.5, 6.5, 2.5)),
+            ("zrange", (-1.5, 1.5)),
+            # the tracer folds phi into [0, phirange[1]), so the table must
+            # start at 0 and span a whole number of periods of 2 pi
+            ("phirange", (0.1, 2 * np.pi / 8, 2)),
+            ("phirange", (0, 2.0, 2)),
+        ):
+            with self.subTest(**{name: bad}), self.assertRaises(ValueError):
+                CatapultCartesianField(coils, surface, **dict(good, **{name: bad}))
 
 
 if __name__ == "__main__":
