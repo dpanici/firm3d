@@ -3206,7 +3206,10 @@ class InterpolatedBoozerField(sopp.InterpolatedBoozerField, BoozerMagneticField)
         if zetarange is None:
             zetarange = (0, 2 * np.pi / nfp, nzeta_interp)
 
-        BoozerMagneticField.__init__(self, field.psi0, self.field_type, nfp)
+        # pass stellsym on: the GPU tracers default to self.stellsym, and leaving it at
+        # the default True would make them tabulate only theta <= pi and mirror the
+        # rest for a non-stellarator-symmetric field
+        BoozerMagneticField.__init__(self, field.psi0, self.field_type, nfp, stellsym)
         if np.any(np.asarray(thetarange[0:2]) < 0) or np.any(
             np.asarray(thetarange[0:2]) > 2 * np.pi
         ):
