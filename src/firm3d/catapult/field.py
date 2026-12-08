@@ -256,6 +256,13 @@ class CatapultCartesianField:
         chunk_size: For a DESC field, how many grid points are differentiated
             at once, which bounds the memory B and its derivatives take; None
             means 1000.
+        vacuum: Whether to trace with the vacuum guiding-center equations,
+            which assume :math:`\nabla \times B = 0`. With False, curl B is
+            tabulated as well and the full guiding-center equations are
+            traced, which keep the terms in the plasma current: the part of
+            the curvature drift that :math:`\mu_0 J_\perp` contributes, and
+            the correction :math:`\mu_0 J_\parallel` makes to
+            :math:`B^*_\parallel`. Only a DESC field provides curl B.
 
     Attributes:
         dtype: The numpy dtype matching ``precision``.
@@ -264,6 +271,7 @@ class CatapultCartesianField:
         quad_info: The tabulated field and distance function, in ``dtype``.
         has_flux_label: Whether the flux label column is present.
         stellsym: Whether the kernel uses stellarator symmetry.
+        vacuum: Whether the vacuum guiding-center equations are traced.
     """
 
     def __init__(
@@ -278,6 +286,7 @@ class CatapultCartesianField:
         zrange=None,
         source_grid=None,
         chunk_size=None,
+        vacuum=True,
     ):
         self.dtype = _dtype_from_precision(precision)
         if flux_label is not None and self.dtype != np.float64:
@@ -298,7 +307,9 @@ class CatapultCartesianField:
             zrange=zrange,
             source_grid=source_grid,
             chunk_size=chunk_size,
+            vacuum=vacuum,
         )
+        self.vacuum = bool(vacuum)
         half_domain = self.zrange[0] >= 0
         if stellsym is None:
             stellsym = half_domain
