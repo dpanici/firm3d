@@ -149,3 +149,109 @@ def desc_ripple_coils(n_coils=8, R0=5.0, radius=1.6, current=2e7):
         current=current, center=[R0, 0, 0], normal=[0, 1, 0], r_n=radius
     )
     return CoilSet.linspaced_angular(coil, n=n_coils)
+
+
+class Tokamak:
+    r"""
+    An axisymmetric, divergence-free field with a plasma current, with flux
+    function :math:`\psi = (k R_0 / 2) ((R - R_0)^2 + Z^2)`,
+    :math:`k = B_0 \iota / R_0`, and poloidal current function
+    :math:`F = B_0 R_0 + \beta \psi`:
+
+    .. math::
+        B = F(\psi) / R \, e_\phi + \nabla \psi \times \nabla \phi,
+        \qquad
+        \nabla \times B = \beta B_{pol} - (k R_0 / R) (1 + R_0 / R) \, e_\phi.
+
+    The guiding-center equations with curl B conserve the canonical toroidal
+    momentum :math:`P_\phi = q \psi + m v_\parallel R B_\phi / |B|` exactly.
+    With :math:`\beta = 0` the current is toroidal, and its curl B only moves
+    the guiding center toroidally and rescales time, so the vacuum equations,
+    which drop curl B, conserve :math:`P_\phi` as well; with
+    :math:`\beta \neq 0`, :math:`\nabla \times B \cdot \nabla |B| \neq 0`
+    and they do not.
+    """
+
+    def __init__(self, B0=5.0, R0=5.0, iota=1.0, beta=0.0):
+        self.B0, self.R0, self.k, self.beta = B0, R0, B0 * iota / R0, beta
+
+    def B(self, rphiz):
+        R, Z = rphiz[:, 0], rphiz[:, 2]
+        k, R0 = self.k, self.R0
+        F = self.B0 * R0 + self.beta * self.psi(rphiz)
+        return np.column_stack((-k * R0 * Z / R, F / R, k * R0 * (R - R0) / R))
+
+    def curl_B(self, rphiz):
+        R = rphiz[:, 0]
+        k, R0 = self.k, self.R0
+        B = self.B(rphiz)
+        return np.column_stack(
+            (self.beta * B[:, 0], -(k * R0 / R) * (1 + R0 / R), self.beta * B[:, 2])
+        )
+
+    def psi(self, rphiz):
+        R, Z = rphiz[:, 0], rphiz[:, 2]
+        return 0.5 * self.k * self.R0 * ((R - self.R0) ** 2 + Z**2)
+
+    def P_phi(self, rphiz, vpar, charge_over_mass):
+        """Canonical toroidal momentum per unit mass."""
+        B = self.B(rphiz)
+        b_phi = B[:, 1] / np.linalg.norm(B, axis=1)
+        return charge_over_mass * self.psi(rphiz) + vpar * rphiz[:, 0] * b_phi
+
+    def desc(self):
+        """The same field as a DESC magnetic field."""
+        import jax.numpy as jnp
+        from desc.magnetic_fields import _MagneticField
+
+        B0, R0, k, beta = self.B0, self.R0, self.k, self.beta
+
+        class TokamakField(_MagneticField):
+            def __init__(self):
+                pass
+
+            def compute_magnetic_field(
+                self,
+                coords,
+                params=None,
+                basis="rpz",
+                source_grid=None,
+                transforms=None,
+                chunk_size=None,
+            ):
+                assert basis == "rpz"
+                coords = jnp.atleast_2d(jnp.asarray(coords))
+                R, Z = coords[:, 0], coords[:, 2]
+                F = B0 * R0 + beta * 0.5 * k * R0 * ((R - R0) ** 2 + Z**2)
+                return jnp.stack(
+                    (-k * R0 * Z / R, F / R, k * R0 * (R - R0) / R), axis=1
+                )
+
+            def compute_magnetic_vector_potential(self, *args, **kwargs):
+                raise NotImplementedError
+
+        return TokamakField()
+
+
+def desc_vacuum_field(Bx=0.2, Bxz=0.05):
+    r"""
+    A three-dimensional vacuum DESC field, curl-free up to round-off: the
+    field of torus_field with a horizontal field B_x, plus the gradient of the
+    harmonic potential :math:`B_{xz} x z = B_{xz} R Z \cos\phi`. Every term
+    of the curl in cylindrical components is nonzero in it, and each one is
+    needed for them to cancel.
+    """
+    import jax.numpy as jnp
+    from desc.magnetic_fields import ScalarPotentialField
+
+    def potential(R, phi, Z, Bxz):
+        return Bxz * R * Z * jnp.cos(phi)
+
+    analytic, _ = torus_field(Bx=Bx)
+    return desc_analytic_field(analytic) + ScalarPotentialField(potential, {"Bxz": Bxz})
+
+
+def rphiz_of(xyz):
+    return np.column_stack(
+        (np.hypot(xyz[:, 0], xyz[:, 1]), np.arctan2(xyz[:, 1], xyz[:, 0]), xyz[:, 2])
+    )

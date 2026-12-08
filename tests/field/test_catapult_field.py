@@ -14,7 +14,9 @@ from firm3d.catapult.tracing import (
     trace_particles_boozer_perturbed_gpu,
 )
 from firm3d.catapult.utils import (
+    _curlB_from_jacobian,
     _desc_B_and_GradAbsB,
+    _desc_B_and_jacobian,
     boozer_interpolant,
     boozer_saw_interpolant,
     cartesian_interpolant,
@@ -28,8 +30,10 @@ from firm3d.saw.ae3d import AE3DEigenvector
 
 from .cylindrical_test_fields import (
     HAS_DESC,
+    Tokamak,
     desc_analytic_field,
     desc_ripple_coils,
+    desc_vacuum_field,
     sample_inside,
     torus_field,
 )
@@ -288,6 +292,13 @@ class TestCatapultCartesianField(unittest.TestCase):
             with self.subTest(**label), refused:
                 CatapultCartesianField(field, surface, **kw)
 
+    def test_full_equations_need_a_desc_field(self):
+        # curl B is only computed for a DESC field
+        field, surface = torus_field(n_cells=4)
+        with self.assertRaisesRegex(ValueError, "vacuum=False"):
+            CatapultCartesianField(field, surface, vacuum=False)
+        self.assertTrue(CatapultCartesianField(field, surface).vacuum)
+
 
 @unittest.skipUnless(HAS_DESC, "DESC not available")
 class TestCartesianInterpolantDESC(unittest.TestCase):
@@ -408,6 +419,75 @@ class TestCartesianInterpolantDESC(unittest.TestCase):
         ):
             with self.subTest(**{name: bad}), self.assertRaises(ValueError):
                 CatapultCartesianField(coils, surface, **dict(good, **{name: bad}))
+
+
+@unittest.skipUnless(HAS_DESC, "DESC not available")
+class TestCartesianCurlBDESC(unittest.TestCase):
+    """curl B of a DESC field, for the full guiding-center equations."""
+
+    def test_curl_B_of_a_current_carrying_field(self):
+        # with a poloidal current as well as a toroidal one, all three
+        # components of curl B are nonzero
+        tokamak = Tokamak(beta=1.0)
+        rphiz = sample_inside(200, fill=0.9, seed=6)
+        B, jac = _desc_B_and_jacobian(tokamak.desc(), rphiz)
+        np.testing.assert_allclose(B, tokamak.B(rphiz), rtol=1e-13, atol=1e-13)
+        curl = tokamak.curl_B(rphiz)
+        self.assertTrue(np.all(np.max(np.abs(curl), axis=0) > 0.1))
+        np.testing.assert_allclose(
+            _curlB_from_jacobian(B, jac, rphiz[:, 0]), curl, rtol=0, atol=1e-12
+        )
+
+    def test_curl_of_a_vacuum_field_vanishes(self):
+        # every term of the curl in cylindrical components is nonzero in this
+        # field, and they cancel only if each one is right, the B_phi / R and
+        # the 1 / R in front of the phi derivatives included
+        rphiz = sample_inside(200, fill=0.9, seed=7)
+        B, jac = _desc_B_and_jacobian(desc_vacuum_field(), rphiz)
+        R = rphiz[:, 0]
+        terms = {
+            "dB_Z/dphi / R": jac[:, 2, 1] / R,
+            "dB_phi/dZ": jac[:, 1, 2],
+            "dB_R/dZ": jac[:, 0, 2],
+            "dB_Z/dR": jac[:, 2, 0],
+            "dB_phi/dR": jac[:, 1, 0],
+            "B_phi / R": B[:, 1] / R,
+            "dB_R/dphi / R": jac[:, 0, 1] / R,
+        }
+        for name, term in terms.items():
+            self.assertGreater(np.max(np.abs(term)), 0.01, name)
+        np.testing.assert_allclose(_curlB_from_jacobian(B, jac, R), 0, atol=1e-12)
+
+    def test_table_layout(self):
+        # curl B follows the boundary distance, and the flux label comes last
+        tokamak = Tokamak()
+        _, surface = torus_field()
+        grid = {
+            "rrange": (3.5, 6.5, 2),
+            "phirange": (0, 2 * np.pi / 8, 2),
+            "zrange": (-1.5, 1.5, 2),
+        }
+        field = tokamak.desc()
+        vacuum = CatapultCartesianField(field, surface, **grid)
+        full = CatapultCartesianField(field, surface, vacuum=False, **grid)
+        labelled = CatapultCartesianField(
+            field,
+            surface,
+            vacuum=False,
+            flux_label=lambda rphiz: tokamak.psi(rphiz),
+            **grid,
+        )
+        self.assertEqual(
+            (vacuum.vacuum, full.vacuum, labelled.vacuum), (True, False, False)
+        )
+        self.assertEqual(vacuum.quad_info.shape[1], 7)
+        self.assertEqual(full.quad_info.shape[1], 10)
+        self.assertEqual(labelled.quad_info.shape[1], 11)
+        np.testing.assert_array_equal(full.quad_info[:, :7], vacuum.quad_info)
+        np.testing.assert_array_equal(labelled.quad_info[:, :10], full.quad_info)
+        # curl B is toroidal in this field
+        np.testing.assert_allclose(full.quad_info[:, [7, 9]], 0, atol=1e-12)
+        self.assertLess(np.max(full.quad_info[:, 8]), -0.1)
 
 
 if __name__ == "__main__":
