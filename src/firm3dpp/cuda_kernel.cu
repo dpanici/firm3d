@@ -12,6 +12,8 @@ namespace py = pybind11;
 #include "collisions.h"
 #include <curand_kernel.h>
 #include <algorithm>
+#include <cmath>
+#include <stdexcept>
 
 #define THREADS_PER_BLOCK 32
 #define PARTICLES_PER_BLOCK 8
@@ -137,6 +139,16 @@ __constant__ bool is_test_d = false;
 __constant__ ThermalBackgroundView coll_backgrounds_d[COLL_MAX_SPECIES];
 __constant__ int coll_n_backgrounds_d = 0;
 __constant__ unsigned long long coll_seed_d = 0;
+
+// Thermalization stop, as ASCOT5's ENDCOND_MIN_ENERGY and ENDCOND_MIN_THERMAL:
+// a collisional marker is stopped once its kinetic energy drops below
+// max(therm_min_energy_d, therm_min_thermal_d * local T of background
+// therm_species_d) and counted as confined. Off unless therm_on_d; every
+// collisional entry point sets these through set_thermalization().
+__constant__ bool   therm_on_d = false;
+__constant__ int    therm_species_d = 0;       // the first ion background
+__constant__ double therm_min_thermal_d = 0.0; // multiple of its temperature
+__constant__ double therm_min_energy_d = 0.0;  // J
 
 __constant__ int coll_n_pts_d[COLL_MAX_SPECIES];
 __constant__ double coll_s_min_d[COLL_MAX_SPECIES];
@@ -1055,14 +1067,17 @@ __device__ void check_has_left(bool* has_left, const T* __restrict__ state, cons
 // The kick is always computed in double, whatever precision the orbit is
 // traced in: the coefficients span many orders of magnitude in v and the
 // CPU tracer evaluates them in double as well.
+//
+// Returns the time into the step at which the marker thermalized (see
+// therm_on_d), or -1 if it did not.
 // ---------------------------------------------------------------------------
 template<typename T, RHS id>
-__device__ void collision_kick(T* state, T* mu, const T* __restrict__ derivs,
-                               double dt_taken, double s_flux,
-                               curandStatePhilox4_32_10_t* rng,
-                               T* v_out)
+__device__ double collision_kick(T* state, T* mu, const T* __restrict__ derivs,
+                                 double dt_taken, double s_flux,
+                                 curandStatePhilox4_32_10_t* rng,
+                                 T* v_out)
 {
-    if (coll_n_backgrounds_d <= 0) return;
+    if (coll_n_backgrounds_d <= 0) return -1.0;
 
     const int p = threadIdx.x;
     constexpr int nout = map_rhs_to_n_deriv_outputs<id, true>();
@@ -1079,13 +1094,23 @@ __device__ void collision_kick(T* state, T* mu, const T* __restrict__ derivs,
                                             coll_backgrounds_d, coll_n_backgrounds_d, &c)
         != COLL_OK) {
         // ln_Lambda <= 0: the model is undefined here.
-        return;
+        return -1.0;
+    }
+
+    // Energy below which the marker counts as thermalized. The position, and
+    // so the local temperature, is frozen during the kick.
+    double E_therm = -1.0;
+    if (therm_on_d) {
+        double n_i, T_i;
+        coll_backgrounds_d[therm_species_d].interp(s_flux, n_i, T_i);
+        E_therm = fmax(therm_min_energy_d, therm_min_thermal_d * COLL_EV_TO_J * T_i);
     }
 
     // Sub-cycle exactly as solve_sde does: one sub-step at a time, re-sized
     // from the refreshed coefficients, so sub-steps shrink as the particle
     // slows into faster collision rates.
     double t_left = dt_taken;
+    double t_therm = -1.0;
     while (t_left > 0.0) {
         double h_sub  = t_left / collision_substeps(v, c, t_left);
         double sqrt_h = sqrt(h_sub);
@@ -1094,6 +1119,10 @@ __device__ void collision_kick(T* state, T* mu, const T* __restrict__ derivs,
         double dW_xi = normal_pair.y * sqrt_h;
         milstein_collision_step(v, xi, c, h_sub, dW_v, dW_xi);
         t_left -= h_sub;
+        if (0.5 * mass_d * v * v < E_therm) {
+            t_therm = dt_taken - fmax(t_left, 0.0);
+            break;
+        }
         if (t_left <= 0.0) break;
         if (compute_collision_coefficients_core(v, s_flux, mass_d, charge_d,
                                                 coll_backgrounds_d, coll_n_backgrounds_d, &c)
@@ -1103,6 +1132,7 @@ __device__ void collision_kick(T* state, T* mu, const T* __restrict__ derivs,
     state[3*PARTICLES_PER_BLOCK + p] = (T)(v * xi);
     mu[p] = (T)(v * v * (1.0 - xi*xi) / (2.0 * B));
     v_out[p] = (T)v;
+    return t_therm;
 }
 
 // this function estimates error, accepts/rejects the proposed step
@@ -1203,9 +1233,18 @@ __device__ void adjust_time(T* __restrict__ t, T* __restrict__ dt, double* __res
                 constexpr int nout = map_rhs_to_n_deriv_outputs<id, coll>();
                 s_flux = (double)derivs[(nout*6 + 6)*PARTICLES_PER_BLOCK + p];
             }
-            collision_kick<T, id>(state, mu, derivs, (double)dt_p, s_flux, rng, v_out);
+            double t_therm = collision_kick<T, id>(state, mu, derivs, (double)dt_p, s_flux, rng, v_out);
+            check_has_left<T, id, coll>(has_left, state, derivs);
+            // A thermalized marker that is still inside stops here and counts
+            // as confined (t = tmax), as in ASCOT5; dt reports the time it
+            // thermalized, negated.
+            if (t_therm >= 0.0 && !has_left[p]) {
+                dt[p] = (T)(-((double)t[p] - (double)dt_p + t_therm));
+                t[p] = (T)tmax[p];
+            }
+        } else {
+            check_has_left<T, id, coll>(has_left, state, derivs);
         }
-        check_has_left<T, id, coll>(has_left, state, derivs);
     }
 }
 
@@ -1456,6 +1495,29 @@ static void release_collision_backgrounds(double* owned)
     gpuErrchk(cudaFree(owned));
 }
 
+// Set the thermalization stop on every collisional launch: stop a marker once
+// its energy is below max(min_energy [J], min_thermal * local T of the first
+// ion background), as ASCOT5's ENDCOND_MIN_ENERGY and ENDCOND_MIN_THERMAL.
+// Both zero (the default) switch it off.
+static void set_thermalization(const vector<ThermalBackground>& backgrounds, double min_energy, double min_thermal){
+    if (!(min_energy >= 0.0) || !(min_thermal >= 0.0) || !std::isfinite(min_energy) || !std::isfinite(min_thermal)) {
+        throw std::invalid_argument("min_energy and min_thermal must be finite and non-negative");
+    }
+    bool on = min_energy > 0.0 || min_thermal > 0.0;
+    int species = -1;
+    for (int i = 0; i < (int)backgrounds.size() && species < 0; ++i) {
+        if (backgrounds[i].charge > 0.0) species = i;
+    }
+    if (min_thermal > 0.0 && species < 0) {
+        throw std::invalid_argument("min_thermal needs an ion (positively charged) background");
+    }
+    species = std::max(species, 0);
+    gpuErrchk(cudaMemcpyToSymbol(therm_on_d, &on, sizeof(bool)));
+    gpuErrchk(cudaMemcpyToSymbol(therm_species_d, &species, sizeof(int)));
+    gpuErrchk(cudaMemcpyToSymbol(therm_min_thermal_d, &min_thermal, sizeof(double)));
+    gpuErrchk(cudaMemcpyToSymbol(therm_min_energy_d, &min_energy, sizeof(double)));
+}
+
 template<typename T, RHS id, bool coll, typename... Args>
 vector<T> gpu_tracing(py::array_t<T> quad_pts, py::array_t<double> x1_range, py::array_t<double> x2_range, py::array_t<double> x3_range,
     py::array_t<T> loc_init, double m, double q, double vtotal, py::array_t<T> vtang, py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in,
@@ -1676,8 +1738,10 @@ template vector<float> boozer_gpu_tracing<float>(py::array_t<float> quad_pts, py
 vector<double> cartesian_collision_gpu_tracing(py::array_t<double> quad_pts, py::array_t<double> rrange,
         py::array_t<double> phirange, py::array_t<double> zrange, py::array_t<double> xyz_init, double m, double q, double vtotal, py::array_t<double> vtang,
         py::array_t<double> tmax, double tol, py::array_t<double> dt_in, int nparticles,
-        const vector<ThermalBackground>& backgrounds, unsigned long long rng_seed){
+        const vector<ThermalBackground>& backgrounds, unsigned long long rng_seed,
+        double min_energy, double min_thermal){
 
+    set_thermalization(backgrounds, min_energy, min_thermal);
     py::array_t<double> mu_in = py::array_t<double>(nparticles);
     std::fill_n(mu_in.mutable_data(), nparticles, -1.0);
 
@@ -1695,8 +1759,10 @@ vector<double> cartesian_collision_gpu_tracing(py::array_t<double> quad_pts, py:
 vector<double> boozer_collision_gpu_tracing(py::array_t<double> quad_pts, py::array_t<double> srange,
         py::array_t<double> trange, py::array_t<double> zrange, py::array_t<double> stz_init, double m, double q, double vtotal, py::array_t<double> vtang,
         py::array_t<double> tmax, double tol, py::array_t<double> dt_in, double psi0, int nparticles,
-        const vector<ThermalBackground>& backgrounds, bool vacuum, unsigned long long rng_seed){
+        const vector<ThermalBackground>& backgrounds, bool vacuum, unsigned long long rng_seed,
+        double min_energy, double min_thermal){
 
+    set_thermalization(backgrounds, min_energy, min_thermal);
     double inv_psi0_charge = 1.0 / (psi0*q);
     double inv_psi0 = 1.0 / psi0;
     gpuErrchk(cudaMemcpyToSymbol(psi0_d, &psi0, sizeof(double)));
