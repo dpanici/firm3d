@@ -1,4 +1,5 @@
 import functools
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -1071,6 +1072,49 @@ class TestingFiniteBeta(unittest.TestCase):
             old_err_Z = err_Z
             old_err_nu = err_nu
             old_err_K = err_K
+
+
+class TestingInterpolatedBoozerFieldStellsym(unittest.TestCase):
+    """
+    InterpolatedBoozerField must expose the stellarator symmetry it was built
+    with as ``.stellsym``, as a field loaded with from_json does. The GPU
+    tracers read that attribute to decide whether theta > pi may be mirrored
+    onto theta < pi, so a non-symmetric field reporting True is silently traced
+    as a symmetrized one.
+    """
+
+    def _field(self, bri, **kwargs):
+        return InterpolatedBoozerField(
+            bri, 3, ns_interp=4, ntheta_interp=4, nzeta_interp=4, **kwargs
+        )
+
+    def test_stellsym_follows_the_interpolated_field(self):
+        bri_sym = BoozerRadialInterpolant(filename_vac, 3, no_K=True, comm=comm)
+        bri_asym = BoozerRadialInterpolant(
+            filename_mhd_lasym, 3, mpol=20, ntor=18, no_K=True, comm=comm
+        )
+        for bri, stellsym in [(bri_sym, True), (bri_asym, False)]:
+            self.assertEqual(bool(bri.stellsym), stellsym)
+            field = self._field(bri)
+            self.assertEqual(bool(field.stellsym), stellsym)
+            self.assertEqual(bool(field.get_stellsym()), stellsym)
+
+        # an explicit stellsym=False on a symmetric field is kept too
+        field = self._field(bri_sym, stellsym=False)
+        self.assertFalse(field.stellsym)
+        self.assertFalse(field.get_stellsym())
+
+    def test_stellsym_survives_json_round_trip(self):
+        bri = BoozerRadialInterpolant(
+            filename_mhd_lasym, 3, mpol=20, ntor=18, no_K=True, comm=comm
+        )
+        field = self._field(bri)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = str(Path(tmpdir) / "field.json")
+            field.to_json(path)
+            loaded = InterpolatedBoozerField.from_json(path)
+        self.assertFalse(loaded.stellsym)
+        self.assertEqual(bool(field.stellsym), bool(loaded.stellsym))
 
 
 class TestingRegularGridInterpolantStorage(unittest.TestCase):
